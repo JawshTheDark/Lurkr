@@ -62,18 +62,21 @@ describe('macOS and desktop icon resolution', () => {
   });
 
   it('resolves unpacked tray icon on packaged macOS, Windows, and Linux', () => {
+    const macUnpackedTray = path.join(
+      '/Applications/Lurkr.app/Contents/Resources',
+      'app-arm64.asar.unpacked',
+      'dist',
+      'lurker-icon-192.png',
+    );
     expect(
       resolveTrayIconPath({
         platform: 'darwin',
         baseDir: '/Applications/Lurkr.app/Contents/Resources/app.asar/dist-electron',
         resourcesPath: '/Applications/Lurkr.app/Contents/Resources',
         arch: 'arm64',
-        exists: (candidate) =>
-          candidate === '/Applications/Lurkr.app/Contents/Resources/app-arm64.asar.unpacked/dist/lurker-icon-192.png',
+        exists: (candidate) => candidate === macUnpackedTray,
       }),
-    ).toBe(
-      '/Applications/Lurkr.app/Contents/Resources/app-arm64.asar.unpacked/dist/lurker-icon-192.png',
-    );
+    ).toBe(macUnpackedTray);
 
     expect(
       resolveTrayIconPath({
