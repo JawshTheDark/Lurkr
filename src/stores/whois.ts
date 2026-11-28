@@ -113,7 +113,7 @@ export const useWhoisStore = create<WhoisState>((set, get) => ({
       nick,
       result: cached && !cached.error ? cached : null,
     });
-    const sent = socketSend({ type: 'raw', networkId, line: `WHOIS ${nick}` });
+    const sent = socketSend({ type: 'raw', networkId, line: `WHOIS ${nick}`, profile: true });
     if (!sent) {
       if (cached && !cached.error) {
         set({ loading: false, refreshError: 'Not connected to Lurker server' });

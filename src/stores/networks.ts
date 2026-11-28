@@ -4,10 +4,12 @@
 import { create } from 'zustand';
 import { api } from '../api';
 import { useAuthStore } from './auth';
+import { useNickMetadataStore } from './nickMetadata';
 import { isVirtualKey } from '../lib/virtualBuffers';
 import { dccChatPeer, isDccChatTarget } from '../shared/channels';
 import type { MultilineLimits } from '../utils/messageSplit';
 import { DEFAULT_PREFIX, type ModeSpec, type PrefixMode } from '../shared/channelModes';
+import { effectiveMetadata } from '../shared/nickMetadata';
 import {
   createEmptyServerProfile,
   ingestServerLines,
@@ -16,6 +18,15 @@ import {
   type ServerLineInput,
 } from '../lib/networkCapabilities';
 
+export interface NetworkProxySummary {
+  enabled: boolean;
+  type: 'socks5' | 'http';
+  host: string;
+  port: number;
+  username?: string;
+  has_password?: boolean;
+}
+
 export interface Network {
   id: number;
   name: string;
@@ -23,6 +34,21 @@ export interface Network {
   port: number;
   nick: string;
   tls: boolean;
+  trusted_certificates?: boolean;
+  username?: string;
+  realname?: string;
+  sasl_account?: string;
+  default_channel?: string;
+  connect_commands?: string;
+  autoconnect?: boolean;
+  flood_protection?: boolean;
+  collapsed?: boolean;
+  hide_muted?: boolean;
+  has_password?: boolean;
+  has_sasl_password?: boolean;
+  client_cert?: ClientCertInfo | null;
+  proxy?: NetworkProxySummary | null;
+  blocked?: boolean;
   [key: string]: unknown;
 }
 
@@ -42,6 +68,9 @@ export interface UserMetadataEntry {
   pronouns?: string;
   homepage?: string;
   status?: string;
+  color?: string;
+  tz?: string;
+  colorSlot?: number;
 }
 
 export interface MetadataLimits {
@@ -147,6 +176,10 @@ interface NetworksStoreState {
   peerFor: (networkId: number | string, nick: string) => PeerPresenceEntry | null;
   peerAccountFor: (networkId: number | string, nick: string) => string | null | undefined;
   metadataFor: (networkId: number | string | null | undefined, nick: string) => UserMetadataEntry | null;
+  wireMetadataFor: (
+    networkId: number | string | null | undefined,
+    nick: string,
+  ) => UserMetadataEntry | null;
   isDccChatLive: (networkId: number | string, target: string) => boolean;
   wasDccChatSecure: (networkId: number | string, target: string) => boolean;
   isDccChatSecure: (networkId: number | string, target: string) => boolean;
@@ -238,6 +271,11 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
     return netState.peerAccounts[nick.toLowerCase()] ?? null;
   },
   metadataFor: (networkId, nick) => {
+    if (networkId == null || !nick) return null;
+    const wire = get().states[networkId]?.userMetadata?.[nick.toLowerCase()] ?? null;
+    return effectiveMetadata(wire, useNickMetadataStore.getState().valuesFor(networkId, nick));
+  },
+  wireMetadataFor: (networkId, nick) => {
     if (networkId == null || !nick) return null;
     return get().states[networkId]?.userMetadata?.[nick.toLowerCase()] ?? null;
   },

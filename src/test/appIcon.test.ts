@@ -3,7 +3,11 @@
 
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { resolveAppIconPath, shouldSetMacDockIcon } from '../../electron/appIcon';
+import {
+  resolveAppIconPath,
+  resolveTrayIconPath,
+  shouldSetMacDockIcon,
+} from '../../electron/appIcon';
 
 describe('macOS and desktop icon resolution', () => {
   it('never overrides Dock or window icons on packaged macOS builds', () => {
@@ -55,5 +59,29 @@ describe('macOS and desktop icon resolution', () => {
         exists: (candidate) => candidate.endsWith('lurker-icon-512.png'),
       }),
     ).toContain('lurker-icon-512.png');
+  });
+
+  it('resolves unpacked tray icon on packaged macOS, Windows, and Linux', () => {
+    expect(
+      resolveTrayIconPath({
+        platform: 'darwin',
+        baseDir: '/Applications/Lurkr.app/Contents/Resources/app.asar/dist-electron',
+        resourcesPath: '/Applications/Lurkr.app/Contents/Resources',
+        arch: 'arm64',
+        exists: (candidate) =>
+          candidate === '/Applications/Lurkr.app/Contents/Resources/app-arm64.asar.unpacked/dist/lurker-icon-192.png',
+      }),
+    ).toBe(
+      '/Applications/Lurkr.app/Contents/Resources/app-arm64.asar.unpacked/dist/lurker-icon-192.png',
+    );
+
+    expect(
+      resolveTrayIconPath({
+        platform: 'win32',
+        baseDir: 'C:\\Lurkr\\resources\\app.asar\\dist-electron',
+        resourcesPath: 'C:\\Lurkr\\resources',
+        exists: (candidate) => candidate.endsWith('lurker-icon.ico'),
+      }),
+    ).toContain('lurker-icon.ico');
   });
 });

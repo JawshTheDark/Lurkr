@@ -7,6 +7,11 @@ import { useChannelNotifyStore } from '../stores/channelNotify';
 import { useNetworksStore } from '../stores/networks';
 import { useIgnoresStore } from '../stores/ignores';
 import { isChannelTarget } from '../shared/channels';
+import {
+  buildNotificationPath,
+  executeNotificationJump,
+  parseNotificationRoute,
+} from '../lib/notificationRoute';
 
 let audioCtx: AudioContext | null = null;
 
@@ -35,6 +40,7 @@ export function sendDesktopNotification(
   title: string,
   body: string,
   bufferPath?: string,
+  onClick?: () => void,
 ): void {
   if (window.lurkerDesktop) {
     void window.lurkerDesktop.notify({ title, body, bufferPath });
@@ -44,6 +50,16 @@ export function sendDesktopNotification(
     const n = new Notification(title, { body });
     n.onclick = () => {
       window.focus();
+      if (typeof n.close === 'function') n.close();
+      if (onClick) {
+        onClick();
+      } else if (bufferPath) {
+        const clean = bufferPath.replace(/^\/chat\//, '');
+        const [pathPart, qs = ''] = clean.split('?');
+        const [netSeg, targetSeg] = pathPart.split('/');
+        const parsed = parseNotificationRoute(netSeg, targetSeg, qs);
+        if (parsed) executeNotificationJump(parsed);
+      }
     };
   }
 }
@@ -86,12 +102,16 @@ export function notifyForEvent(event: any): void {
     playSound();
   }
 
+  const messageId = typeof event.id === 'number' && Number.isInteger(event.id) && event.id > 0
+    ? event.id
+    : null;
+
   useToastsStore.getState().push({
     title,
     body,
     networkId: Number(networkId),
     target,
-    messageId: typeof event.id === 'number' ? event.id : undefined,
+    messageId: messageId ?? undefined,
     kind: isHighlight ? 'highlight' : isDm ? 'dm' : 'always_notify',
   });
 
@@ -99,6 +119,13 @@ export function notifyForEvent(event: any): void {
     settings.effective('notifications.desktop.enabled') !== false &&
     (!document.hasFocus() || document.visibilityState !== 'visible')
   ) {
-    sendDesktopNotification(title, body, `/chat/${networkId}/${encodeURIComponent(target)}`);
+    const bufferPath = buildNotificationPath(Number(networkId), target, messageId);
+    sendDesktopNotification(title, body, bufferPath, () => {
+      executeNotificationJump({
+        networkId: Number(networkId),
+        target,
+        messageId,
+      });
+    });
   }
 }

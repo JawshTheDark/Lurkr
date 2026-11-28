@@ -34,7 +34,9 @@ import { useHighlightsStore } from '../stores/highlights';
 import { useIgnoresStore } from '../stores/ignores';
 import { useInputHistoryStore } from '../stores/inputHistory';
 import { useNetworksStore } from '../stores/networks';
+import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useNickNotesStore } from '../stores/nickNotes';
+import { downloadTextFile } from '../utils/download';
 import { useNicklistCollapseStore } from '../stores/nicklistCollapse';
 import { usePinsStore } from '../stores/pins';
 import { useReactionsStore } from '../stores/reactions';
@@ -188,6 +190,7 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
   useChannelNotifyStore.getState().applySnapshot(snapshot);
   useE2eChannelsStore.getState().applySnapshot(snapshot);
   useIgnoresStore.getState().applySnapshot(snapshot, globalIgnores);
+  useNickMetadataStore.getState().applySnapshot(snapshot);
   useNickNotesStore.getState().applySnapshot(snapshot);
   useRelayBotsStore.getState().applySnapshot(snapshot);
   retireStaleDccOfferToasts(snapshot);
@@ -639,11 +642,16 @@ function handleIrcEvent(event: any): void {
       break;
     case 'system':
     case 'dcc':
-    case 'e2e':
-    case 'ctcp':
-    case 'motd':
       takeLive(event);
       break;
+    case 'e2e':
+    case 'ctcp':
+    case 'motd': {
+      const targetFallback =
+        event.target || (event.networkId != null ? `:server:${event.networkId}` : ':system:');
+      takeLive(targetFallback === event.target ? event : { ...event, target: targetFallback });
+      break;
+    }
     case 'error':
       if (event.target) {
         const res = takeLive(event);
@@ -913,6 +921,52 @@ function handleMessage(raw: string): void {
     return;
   }
 
+  if (payload.kind === 'e2eExport') {
+    if (payload.ok && typeof payload.json === 'string') {
+      const stamp = new Date().toISOString().slice(0, 10);
+      downloadTextFile(`lurker-e2e-keyring-${stamp}.json`, payload.json);
+      const c = (payload.counts as Record<string, number>) || {};
+      useToastsStore.getState().push({
+        kind: 'info',
+        title: 'E2E keyring exported',
+        body: `Saved ${c.peers ?? 0} peer(s), ${c.incoming ?? 0} session(s). Keep this file private — it contains your private key.`,
+      });
+    } else {
+      useToastsStore.getState().push({
+        kind: 'error',
+        title: 'E2E export failed',
+        body: String(payload.reason ?? 'unknown error'),
+      });
+    }
+    return;
+  }
+
+  if (payload.kind === 'e2eImport') {
+    if (payload.ok) {
+      const c = (payload.counts as Record<string, number>) || {};
+      const idNote = payload.identityChanged
+        ? ' Your account identity changed — peers will need to reverify you.'
+        : '';
+      useToastsStore.getState().push({
+        kind: payload.identityChanged ? 'warn' : 'info',
+        title: 'E2E keyring imported',
+        body: `Replaced with ${c.peers ?? 0} peer(s), ${c.incoming ?? 0} session(s).${idNote}`,
+      });
+    } else {
+      useToastsStore.getState().push({
+        kind: 'error',
+        title: 'E2E import failed',
+        body: String(payload.reason ?? 'unknown error'),
+      });
+    }
+    return;
+  }
+
+  if (payload.kind === 'networks-changed') {
+    void useNetworksStore.getState().fetchAll().catch(() => {});
+    return;
+  }
+
   if (payload.kind === 'pins-changed') {
     usePinsStore.getState().setNetwork(payload.networkId, payload.pinned || []);
     return;
@@ -962,6 +1016,13 @@ function handleMessage(raw: string): void {
 
   if (payload.kind === 'nick-note-updated') {
     useNickNotesStore.getState().applyUpdate(payload.networkId, payload.nick, payload.note ?? null);
+    return;
+  }
+
+  if (payload.kind === 'nick-metadata-updated') {
+    useNickMetadataStore
+      .getState()
+      .applyUpdate(payload.networkId, payload.nick, payload.values ?? null);
     return;
   }
 

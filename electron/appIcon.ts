@@ -76,3 +76,39 @@ export function resolveAppIconPath({
   }
   return undefined;
 }
+
+/**
+ * Resolve the platform-appropriate icon file for the persistent system tray /
+ * macOS menu bar extra. Unlike `resolveAppIconPath`, packaged macOS bundles
+ * still need an unpacked PNG file path because Electron `Tray` takes an image
+ * rather than reading Info.plist CFBundleIconFile.
+ */
+export function resolveTrayIconPath({
+  platform = process.platform,
+  baseDir,
+  resourcesPath,
+  arch = process.arch,
+  exists = fs.existsSync,
+}: Omit<AppIconResolveOptions, 'isPackaged'> & { isPackaged?: boolean }): string | undefined {
+  const unpackedDirs = resourcesPath
+    ? [
+        path.join(resourcesPath, `app-${arch}.asar.unpacked`, 'dist'),
+        path.join(resourcesPath, 'app.asar.unpacked', 'dist'),
+      ]
+    : [];
+  const prodDist = path.join(baseDir, '../dist');
+  const devPublic = path.join(baseDir, '../public');
+
+  const names =
+    platform === 'win32'
+      ? ['lurker-icon.ico', 'lurker-icon-512.png']
+      : ['lurker-icon-192.png', 'lurker-icon-512.png', 'favicon-32.png'];
+
+  for (const name of names) {
+    for (const dir of [...unpackedDirs, prodDist, devPublic]) {
+      const candidate = path.join(dir, name);
+      if (exists(candidate)) return candidate;
+    }
+  }
+  return undefined;
+}

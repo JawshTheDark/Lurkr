@@ -2,7 +2,7 @@
   "name": "lurker-react-client",
   "desktopName": "lurkr.desktop",
   "private": true,
-  "version": "2.7.21",
+  "version": "2.8.0",
   "description": "Electron + React desktop client for Lurker IRC with full parity",
   "type": "module",
   "main": "dist-electron/main.js",
@@ -41,6 +41,7 @@
     ],
     "asarUnpack": [
       "dist/lurker-icon-512.png",
+      "dist/lurker-icon-192.png",
       "dist/lurker-icon.ico"
     ],
     "linux": {

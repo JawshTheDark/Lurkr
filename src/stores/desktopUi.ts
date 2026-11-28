@@ -27,11 +27,13 @@ interface DesktopUiState {
   commandsOpen: boolean;
   shortcutsOpen: boolean;
   promptKind: IrcPromptKind | null;
+  profileEditorNetworkId: number | null;
   requestedSettingsSection: string | null;
   loginShowServerConfigNonce: number;
   pasteImageNonce: number;
   pendingChatAction: { action: string; arg?: string; nonce: number } | null;
   pendingComposeInsert: { text: string; nonce: number } | null;
+  pendingE2eImport: { networkId: number; nonce: number } | null;
   pendingMessageJump: {
     networkId: number | null;
     target: string;
@@ -47,6 +49,8 @@ interface DesktopUiState {
   closeShortcuts: () => void;
   openPrompt: (kind: IrcPromptKind) => void;
   closePrompt: () => void;
+  openProfileEditor: (networkId: number) => void;
+  closeProfileEditor: () => void;
   requestSettingsSection: (section: string | null) => void;
   triggerLoginServerConfig: () => void;
   triggerPasteImage: () => void;
@@ -54,6 +58,8 @@ interface DesktopUiState {
   consumeChatAction: (nonce: number) => void;
   insertIntoComposer: (text: string) => void;
   consumeComposeInsert: (nonce: number) => void;
+  requestE2eImport: (networkId: number) => void;
+  consumeE2eImport: (nonce: number) => void;
   requestMessageJump: (jump: {
     networkId: number | null;
     target: string;
@@ -69,11 +75,13 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   commandsOpen: false,
   shortcutsOpen: false,
   promptKind: null,
+  profileEditorNetworkId: null,
   requestedSettingsSection: null,
   loginShowServerConfigNonce: 0,
   pasteImageNonce: 0,
   pendingChatAction: null,
   pendingComposeInsert: null,
+  pendingE2eImport: null,
   pendingMessageJump: null,
 
   openAbout: (tab = 'program') => set({ aboutOpen: true, aboutTab: tab }),
@@ -84,6 +92,8 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   closeShortcuts: () => set({ shortcutsOpen: false }),
   openPrompt: (kind) => set({ promptKind: kind }),
   closePrompt: () => set({ promptKind: null }),
+  openProfileEditor: (networkId) => set({ profileEditorNetworkId: networkId }),
+  closeProfileEditor: () => set({ profileEditorNetworkId: null }),
   requestSettingsSection: (section) => set({ requestedSettingsSection: section }),
   triggerLoginServerConfig: () =>
     set((s) => ({ loginShowServerConfigNonce: s.loginShowServerConfigNonce + 1 })),
@@ -95,6 +105,9 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   insertIntoComposer: (text) => set({ pendingComposeInsert: { text, nonce: nextNonce++ } }),
   consumeComposeInsert: (nonce) =>
     set((s) => (s.pendingComposeInsert?.nonce === nonce ? { pendingComposeInsert: null } : s)),
+  requestE2eImport: (networkId) => set({ pendingE2eImport: { networkId, nonce: nextNonce++ } }),
+  consumeE2eImport: (nonce) =>
+    set((s) => (s.pendingE2eImport?.nonce === nonce ? { pendingE2eImport: null } : s)),
   requestMessageJump: (jump) => {
     const nonce = nextNonce++;
     set({ pendingMessageJump: { ...jump, nonce } });

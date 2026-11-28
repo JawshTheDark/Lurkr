@@ -22,6 +22,8 @@ function trimForColor(nick: string, stopChars: string): string {
   return out;
 }
 
+export type NickColorHash = 'djb2-32' | 'sum';
+
 function djb2(str: string): number {
   let h = 5381 >>> 0;
   for (const ch of str) {
@@ -32,25 +34,36 @@ function djb2(str: string): number {
   return h;
 }
 
+function utf16Sum(str: string): number {
+  let sum = 0;
+  for (let i = 0; i < str.length; i++) {
+    sum += str.charCodeAt(i);
+  }
+  return sum;
+}
+
 interface NickColorOptions {
   palette: string[];
   stopChars: string;
+  hash?: NickColorHash;
 }
 
 const DEFAULT_NICK_OPTS: NickColorOptions = {
   palette: ['#ed6c89', '#fc9867', '#ffd866', '#a9dc76', '#78dce8', '#ab9df2'],
   stopChars: '_-|`',
+  hash: 'djb2-32',
 };
 
 export function nickColor(
   nick: string | null | undefined,
-  { palette, stopChars }: NickColorOptions = DEFAULT_NICK_OPTS,
+  { palette, stopChars, hash = 'djb2-32' }: NickColorOptions = DEFAULT_NICK_OPTS,
 ): string | null {
   if (!nick) return null;
   if (!palette || palette.length === 0) return null;
   const normalized = trimForColor(nick, stopChars || '').toLowerCase();
   if (!normalized) return null;
-  return palette[djb2(normalized) % palette.length];
+  const digest = hash === 'sum' ? utf16Sum(normalized) : djb2(normalized);
+  return palette[digest % palette.length];
 }
 
 // Chars that can appear inside an IRC nick (RFC 2812 plus the usual extensions).

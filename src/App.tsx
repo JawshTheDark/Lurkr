@@ -2,9 +2,18 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useEffect, useState } from 'react';
-import { Route, Routes, HashRouter, Navigate, useNavigate } from 'react-router-dom';
+import {
+  Route,
+  Routes,
+  HashRouter,
+  Navigate,
+  useLocation,
+  useNavigate,
+  useParams,
+} from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { initDesktopServerUrl, onAuthFailure, getServerUrl } from './api';
+import { executeNotificationJump, parseNotificationRoute } from './lib/notificationRoute';
 import { registerAllSessionResets } from './stores/registerResets';
 import { useAuthStore } from './stores/auth';
 import { useConfigStore } from './stores/config';
@@ -30,6 +39,22 @@ import { AccountRecoveryView } from './views/AccountRecoveryView';
 import { OAuthAuthorizeView } from './views/OAuthAuthorizeView';
 
 registerAllSessionResets();
+
+const ChatRouteView: React.FC = () => {
+  const { networkId, target } = useParams<{ networkId?: string; target?: string }>();
+  const location = useLocation();
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    const parsed = parseNotificationRoute(networkId, target, location.search);
+    if (parsed) {
+      executeNotificationJump(parsed);
+    }
+    navigate('/', { replace: true });
+  }, [networkId, target, location.search, navigate]);
+
+  return <ChatView />;
+};
 
 const AppRoutes: React.FC = () => {
   const navigate = useNavigate();
@@ -122,6 +147,14 @@ const AppRoutes: React.FC = () => {
               <Navigate to="/login" replace />
             )
           }
+        />
+        <Route
+          path="/chat/:networkId/:target"
+          element={user ? <ChatRouteView /> : <Navigate to="/login" replace />}
+        />
+        <Route
+          path="/chat/:networkId"
+          element={user ? <ChatRouteView /> : <Navigate to="/login" replace />}
         />
         <Route
           path="/"

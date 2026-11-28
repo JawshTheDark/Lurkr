@@ -168,6 +168,25 @@ export function useDesktopMenuBridge(): void {
     void updateMenuState(menuState).catch(() => {});
   }, [menuState]);
 
+  const lastBadgeRef = useRef<string>('');
+  useEffect(() => {
+    const setBadge = window.lurkerDesktop?.setBadge;
+    if (!setBadge) return;
+    let highlights = 0;
+    let unread = 0;
+    if (user) {
+      for (const buf of Object.values(buffers)) {
+        if (!buf) continue;
+        highlights += Math.max(0, Number(buf.highlighted) || 0);
+        unread += Math.max(0, Number(buf.unread) || 0);
+      }
+    }
+    const sig = `${highlights}:${unread}`;
+    if (sig === lastBadgeRef.current) return;
+    lastBadgeRef.current = sig;
+    void setBadge({ highlights, unread }).catch(() => {});
+  }, [user, buffers]);
+
   useEffect(() => {
     return useUpdaterStore.getState().init();
   }, []);

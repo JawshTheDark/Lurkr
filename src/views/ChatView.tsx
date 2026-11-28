@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Menu,
   Users,
@@ -31,6 +31,7 @@ import { useDesktopUiStore } from '../stores/desktopUi';
 import { isChannelTarget } from '../shared/channels';
 import { cycleActiveBuffer } from '../utils/cycleBuffers';
 import { buildCapabilityContext, formatServerSummary } from '../lib/networkCapabilities';
+import { importE2eKeyringFile } from '../lib/e2eKeyring';
 import { useViewport } from '../hooks/useViewport';
 import { BufferList } from '../components/BufferList';
 import { ScrollingTopic } from '../components/ScrollingTopic';
@@ -50,6 +51,7 @@ import { HighlightsModal } from '../components/HighlightsModal';
 import { BookmarksModal } from '../components/BookmarksModal';
 import { IgnoreModal } from '../components/IgnoreModal';
 import { WhoisModal } from '../components/WhoisModal';
+import { ProfileEditorModal } from '../components/ProfileEditorModal';
 import { DccModal } from '../components/DccModal';
 import { OperToolbar } from '../components/OperToolbar';
 import { OperConsoleModal } from '../components/OperConsoleModal';
@@ -111,6 +113,16 @@ export const ChatView: React.FC = () => {
     return useSettingsStore.getState().effective('look.layout.show_channel_list') !== false;
   }, [settingsValues]);
   const pendingChatAction = useDesktopUiStore((s) => s.pendingChatAction);
+  const pendingE2eImport = useDesktopUiStore((s) => s.pendingE2eImport);
+  const e2eImportInputRef = useRef<HTMLInputElement | null>(null);
+  const e2eImportNetIdRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!pendingE2eImport) return;
+    e2eImportNetIdRef.current = pendingE2eImport.networkId;
+    useDesktopUiStore.getState().consumeE2eImport(pendingE2eImport.nonce);
+    e2eImportInputRef.current?.click();
+  }, [pendingE2eImport]);
 
   // Quick Switcher (Ctrl/Cmd+K)
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -610,8 +622,24 @@ export const ChatView: React.FC = () => {
         onClose={() => setIgnoreOpen(false)}
       />
       <WhoisModal />
+      <ProfileEditorModal />
       <OperConsoleModal />
       <DccModal />
+      <input
+        ref={e2eImportInputRef}
+        type="file"
+        accept=".json,application/json"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          const nid = e2eImportNetIdRef.current;
+          e2eImportNetIdRef.current = null;
+          if (file && nid != null) {
+            void importE2eKeyringFile(nid, file);
+          }
+        }}
+      />
 
       {/* Quick Switcher (Ctrl/Cmd+K) */}
       <AppModal

@@ -13,6 +13,7 @@ import {
   screen,
   session,
   shell,
+  Tray,
 } from 'electron';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -23,7 +24,16 @@ import {
   DEFAULT_MENU_STATE,
   type DesktopMenuState,
 } from './menu.js';
-import { resolveAppIconPath, shouldSetMacDockIcon } from './appIcon.js';
+import {
+  resolveAppIconPath,
+  resolveTrayIconPath,
+  shouldSetMacDockIcon,
+} from './appIcon.js';
+import {
+  filterSpellcheckLanguages,
+  formatTrayTooltip,
+  shouldHideToTrayOnClose,
+} from './desktopHelpers.js';
 import { transcodeWebmFile, type TranscodeWebmRequest } from './transcode.js';
 import { EncryptedPreviewCache } from './previewCache.js';
 import { DesktopUpdater } from './updater.js';
@@ -151,6 +161,17 @@ interface DesktopConfig {
   serverUrl: string;
   allowSelfSigned: boolean;
   autoCheckUpdates?: boolean;
+  closeToTray?: boolean;
+  trayEnabled?: boolean;
+  spellcheckEnabled?: boolean;
+  spellcheckLanguages?: string[];
+}
+
+interface DesktopSpellcheckState {
+  enabled: boolean;
+  languages: string[];
+  availableLanguages: string[];
+  platformSupported: boolean;
 }
 
 function getConfigPath(): string {
@@ -161,11 +182,20 @@ function getWindowStatePath(): string {
   return path.join(app.getPath('userData'), 'window-state.json');
 }
 
+function sanitizeStringArray(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+}
+
 function loadConfig(): DesktopConfig {
   const fallback: DesktopConfig = {
     serverUrl: process.env.LURKER_SERVER_URL || '',
     allowSelfSigned: false,
     autoCheckUpdates: true,
+    closeToTray: false,
+    trayEnabled: true,
+    spellcheckEnabled: true,
+    spellcheckLanguages: [],
   };
   try {
     const raw = fs.readFileSync(getConfigPath(), 'utf8');
@@ -176,6 +206,10 @@ function loadConfig(): DesktopConfig {
         : fallback.serverUrl,
       allowSelfSigned: Boolean(parsed.allowSelfSigned),
       autoCheckUpdates: parsed.autoCheckUpdates !== false,
+      closeToTray: Boolean(parsed.closeToTray),
+      trayEnabled: parsed.trayEnabled !== false,
+      spellcheckEnabled: parsed.spellcheckEnabled !== false,
+      spellcheckLanguages: sanitizeStringArray(parsed.spellcheckLanguages),
     };
   } catch {
     return fallback;
@@ -248,12 +282,27 @@ let mainWindow: BrowserWindow | null = null;
 let desktopConfig: DesktopConfig = loadConfig();
 let currentMenuState: DesktopMenuState = DEFAULT_MENU_STATE;
 let pendingMenuAction: { action: string; arg?: string } | null = null;
+let pendingNavigatePath: string | null = null;
+let tray: Tray | null = null;
+let lastBadgeCounts = { highlights: 0, unread: 0 };
+let isQuitting = false;
 let isShuttingDown = false;
 let shutdownDispose: (() => void) | null = null;
+
+function destroyTray(): void {
+  if (!tray) return;
+  try {
+    tray.destroy();
+  } catch {
+    // ignore
+  }
+  tray = null;
+}
 
 function beginFastShutdown(exitNow: boolean): void {
   if (!isShuttingDown) {
     isShuttingDown = true;
+    destroyTray();
     for (const win of BrowserWindow.getAllWindows()) {
       if (!win.isDestroyed()) saveWindowState(win);
     }
@@ -275,15 +324,235 @@ function beginFastShutdown(exitNow: boolean): void {
   }
 }
 
+function applySpellcheckConfig(ses: Electron.Session, cfg: DesktopConfig): void {
+  try {
+    const enabled = cfg.spellcheckEnabled !== false;
+    ses.setSpellCheckerEnabled(enabled);
+    if (!enabled || process.platform === 'darwin') return;
+    const available = ses.availableSpellCheckerLanguages ?? [];
+    if (available.length === 0) return;
+    const requested = sanitizeStringArray(cfg.spellcheckLanguages);
+    const filtered =
+      requested.length > 0
+        ? filterSpellcheckLanguages(requested, available)
+        : filterSpellcheckLanguages([app.getLocale() || 'en-US'], available);
+    if (filtered.length > 0) {
+      ses.setSpellCheckerLanguages(filtered);
+    }
+  } catch (err) {
+    console.warn('[lurkr] failed to apply spellcheck settings:', err);
+  }
+}
+
+function getSpellcheckStateSnapshot(ses: Electron.Session, cfg: DesktopConfig): DesktopSpellcheckState {
+  const availableLanguages = (() => {
+    try {
+      return [...(ses.availableSpellCheckerLanguages ?? [])];
+    } catch {
+      return [];
+    }
+  })();
+  const languages = (() => {
+    try {
+      if (process.platform === 'darwin') return [];
+      const active = ses.getSpellCheckerLanguages?.() ?? [];
+      if (active.length > 0) return [...active];
+      return filterSpellcheckLanguages(cfg.spellcheckLanguages, availableLanguages);
+    } catch {
+      return [];
+    }
+  })();
+  return {
+    enabled: cfg.spellcheckEnabled !== false,
+    languages,
+    availableLanguages,
+    platformSupported: true,
+  };
+}
+
+function resolveTrayNativeImage(): Electron.NativeImage {
+  const iconPath = resolveTrayIconPath({
+    platform: process.platform,
+    baseDir: __dirname,
+    resourcesPath: process.resourcesPath,
+    arch: process.arch,
+  });
+  if (iconPath) {
+    try {
+      const img = nativeImage.createFromPath(iconPath);
+      if (!img.isEmpty()) {
+        if (process.platform === 'darwin') {
+          return img.resize({ width: 18, height: 18, quality: 'best' });
+        }
+        if (process.platform === 'linux') {
+          return img.resize({ width: 22, height: 22, quality: 'best' });
+        }
+        return img;
+      }
+    } catch {
+      // fall through to bitmap fallback
+    }
+  }
+  return getUnreadOverlayIcon();
+}
+
+function updateTrayMenu(): void {
+  if (!tray) return;
+  try {
+    const tooltip = formatTrayTooltip(lastBadgeCounts);
+    tray.setToolTip(tooltip);
+    if (process.platform === 'darwin') {
+      tray.setTitle(lastBadgeCounts.highlights > 0 ? ` ${lastBadgeCounts.highlights}` : '');
+    }
+    const winVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+    const menu = Menu.buildFromTemplate([
+      { label: tooltip, enabled: false },
+      { type: 'separator' },
+      {
+        label: winVisible ? 'Hide to Tray' : 'Show Lurkr',
+        click: () => {
+          if (winVisible && mainWindow && !mainWindow.isDestroyed()) {
+            saveWindowState(mainWindow);
+            mainWindow.hide();
+            updateTrayMenu();
+          } else {
+            focusMainWindow();
+          }
+        },
+      },
+      {
+        label: 'Quick Switcher…',
+        enabled: currentMenuState.loggedIn,
+        click: () => dispatchMenuAction('switcher:open'),
+      },
+      {
+        label: 'Settings…',
+        enabled: currentMenuState.loggedIn,
+        click: () => dispatchMenuAction('nav:settings'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Close to Tray',
+        type: 'checkbox',
+        checked: Boolean(desktopConfig.closeToTray),
+        click: () => {
+          updateDesktopConfig({ closeToTray: !desktopConfig.closeToTray });
+        },
+      },
+      {
+        label: 'Check for Updates…',
+        click: () => dispatchMenuAction('help:check-updates'),
+      },
+      { type: 'separator' },
+      {
+        label: 'Quit Lurkr',
+        click: () => {
+          isQuitting = true;
+          app.quit();
+        },
+      },
+    ]);
+    tray.setContextMenu(menu);
+  } catch {
+    // ignore tray update errors on unsupported desktop environments
+  }
+}
+
+function syncTray(): void {
+  const shouldEnable = desktopConfig.trayEnabled !== false;
+  if (!shouldEnable) {
+    destroyTray();
+    return;
+  }
+  if (!tray && app.isReady()) {
+    try {
+      tray = new Tray(resolveTrayNativeImage());
+      tray.on('click', () => {
+        if (!mainWindow || mainWindow.isDestroyed()) {
+          createWindow();
+          return;
+        }
+        if (!mainWindow.isVisible() || mainWindow.isMinimized()) {
+          focusMainWindow();
+        } else if (mainWindow.isFocused()) {
+          saveWindowState(mainWindow);
+          mainWindow.hide();
+          updateTrayMenu();
+        } else {
+          focusMainWindow();
+        }
+      });
+      tray.on('double-click', () => {
+        focusMainWindow();
+      });
+    } catch (err) {
+      console.warn('[lurkr] system tray unavailable in this desktop session:', err);
+      tray = null;
+      return;
+    }
+  }
+  updateTrayMenu();
+}
+
+function updateDesktopConfig(next: Partial<DesktopConfig>): DesktopConfig {
+  desktopConfig = {
+    serverUrl:
+      typeof next.serverUrl === 'string' && next.serverUrl.trim()
+        ? next.serverUrl.trim().replace(/\/+$/, '')
+        : desktopConfig.serverUrl,
+    allowSelfSigned:
+      typeof next.allowSelfSigned === 'boolean'
+        ? next.allowSelfSigned
+        : desktopConfig.allowSelfSigned,
+    autoCheckUpdates:
+      typeof next.autoCheckUpdates === 'boolean'
+        ? next.autoCheckUpdates
+        : desktopConfig.autoCheckUpdates,
+    closeToTray:
+      typeof next.closeToTray === 'boolean'
+        ? next.closeToTray
+        : desktopConfig.closeToTray,
+    trayEnabled:
+      typeof next.trayEnabled === 'boolean'
+        ? next.trayEnabled
+        : desktopConfig.trayEnabled,
+    spellcheckEnabled:
+      typeof next.spellcheckEnabled === 'boolean'
+        ? next.spellcheckEnabled
+        : desktopConfig.spellcheckEnabled,
+    spellcheckLanguages:
+      next.spellcheckLanguages !== undefined
+        ? sanitizeStringArray(next.spellcheckLanguages)
+        : desktopConfig.spellcheckLanguages,
+  };
+  saveConfig(desktopConfig);
+  applySpellcheckConfig(session.defaultSession, desktopConfig);
+  syncTray();
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('lurker:config-updated', desktopConfig);
+  }
+  return desktopConfig;
+}
+
+function sendNavigateToWindow(targetPath: string): void {
+  focusMainWindow();
+  if (!mainWindow || mainWindow.isDestroyed() || mainWindow.webContents.isLoadingMainFrame()) {
+    pendingNavigatePath = targetPath;
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      createWindow();
+    }
+    return;
+  }
+  mainWindow.webContents.send('lurker:navigate', targetPath);
+}
+
 function dispatchMenuAction(action: string, arg?: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
     pendingMenuAction = { action, arg };
     createWindow();
     return;
   }
-  if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
-  mainWindow.focus();
+  focusMainWindow();
   mainWindow.webContents.send('lurker:menu-action', { action, arg });
 }
 
@@ -510,9 +779,25 @@ function createWindow(): void {
   mainWindow.on('maximize', rebuildApplicationMenu);
   mainWindow.on('unmaximize', rebuildApplicationMenu);
   mainWindow.on('always-on-top-changed', rebuildApplicationMenu);
+  mainWindow.on('show', updateTrayMenu);
+  mainWindow.on('hide', updateTrayMenu);
 
-  mainWindow.on('close', () => {
+  mainWindow.on('close', (event) => {
     if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(mainWindow);
+    if (
+      shouldHideToTrayOnClose({
+        closeToTray: Boolean(desktopConfig.closeToTray),
+        hasTray: Boolean(tray),
+        isQuitting,
+        isShuttingDown,
+      })
+    ) {
+      event.preventDefault();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.hide();
+        updateTrayMenu();
+      }
+    }
   });
 
   // On Windows shutdown/restart/logoff, persist bounds at query-session-end and
@@ -533,13 +818,21 @@ function createWindow(): void {
   mainWindow.on('closed', () => {
     mainWindow = null;
     rebuildApplicationMenu();
+    updateTrayMenu();
   });
 
   mainWindow.webContents.once('did-finish-load', () => {
-    if (!pendingMenuAction || !mainWindow || mainWindow.isDestroyed()) return;
-    const queued = pendingMenuAction;
-    pendingMenuAction = null;
-    mainWindow.webContents.send('lurker:menu-action', queued);
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (pendingMenuAction) {
+      const queued = pendingMenuAction;
+      pendingMenuAction = null;
+      mainWindow.webContents.send('lurker:menu-action', queued);
+    }
+    if (pendingNavigatePath) {
+      const targetPath = pendingNavigatePath;
+      pendingNavigatePath = null;
+      mainWindow.webContents.send('lurker:navigate', targetPath);
+    }
   });
 
   if (isDev) {
@@ -570,10 +863,14 @@ if (process.platform === 'linux') {
 }
 
 function focusMainWindow(): void {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow();
+    return;
+  }
   if (mainWindow.isMinimized()) mainWindow.restore();
-  mainWindow.show();
+  if (!mainWindow.isVisible()) mainWindow.show();
   mainWindow.focus();
+  updateTrayMenu();
 }
 
 if (
@@ -611,13 +908,27 @@ app.on('web-contents-created', (_event, contents) => {
   contents.on('context-menu', (_menuEvent, params) => {
     if (!params.isEditable) return;
     const menuItems: Electron.MenuItemConstructorOptions[] = [];
-    if (params.misspelledWord && params.dictionarySuggestions.length > 0) {
+    const misspelled = params.misspelledWord?.trim();
+    if (misspelled) {
       for (const suggestion of params.dictionarySuggestions.slice(0, 6)) {
         menuItems.push({
           label: suggestion,
           click: () => contents.replaceMisspelling(suggestion),
         });
       }
+      if (params.dictionarySuggestions.length > 0) {
+        menuItems.push({ type: 'separator' });
+      }
+      menuItems.push({
+        label: `Add “${misspelled}” to Dictionary`,
+        click: () => {
+          try {
+            contents.session.addWordToSpellCheckerDictionary(misspelled);
+          } catch {
+            // ignore unsupported dictionary additions
+          }
+        },
+      });
       menuItems.push({ type: 'separator' });
     }
     menuItems.push(
@@ -631,6 +942,52 @@ app.on('web-contents-created', (_event, contents) => {
       { type: 'separator' },
       { role: 'selectAll', enabled: params.editFlags.canSelectAll },
     );
+
+    const spellState = getSpellcheckStateSnapshot(contents.session, desktopConfig);
+    const spellLangChoices = Array.from(
+      new Set([
+        ...spellState.languages,
+        ...spellState.availableLanguages.filter((l) =>
+          /^(en|de|fr|es|pt|it|nl|pl|sv|nb|da|fi|ru|uk|ja|ko|zh)/i.test(l),
+        ),
+        ...spellState.availableLanguages.slice(0, 12),
+      ]),
+    ).slice(0, 18);
+    menuItems.push(
+      { type: 'separator' },
+      {
+        label: 'Spellcheck',
+        submenu: [
+          {
+            label: 'Check Spelling While Typing',
+            type: 'checkbox',
+            checked: spellState.enabled,
+            click: () => {
+              updateDesktopConfig({ spellcheckEnabled: !spellState.enabled });
+            },
+          },
+          ...(process.platform !== 'darwin' && spellLangChoices.length > 0
+            ? [
+                { type: 'separator' as const },
+                ...spellLangChoices.map(
+                  (lang): Electron.MenuItemConstructorOptions => ({
+                    label: lang,
+                    type: 'checkbox',
+                    checked: spellState.languages.includes(lang),
+                    click: () => {
+                      const next = spellState.languages.includes(lang)
+                        ? spellState.languages.filter((x) => x !== lang)
+                        : [...spellState.languages, lang];
+                      updateDesktopConfig({ spellcheckLanguages: next });
+                    },
+                  }),
+                ),
+              ]
+            : []),
+        ],
+      },
+    );
+
     Menu.buildFromTemplate(menuItems).popup({
       window: BrowserWindow.fromWebContents(contents) ?? undefined,
     });
@@ -639,44 +996,71 @@ app.on('web-contents-created', (_event, contents) => {
 
 app.whenReady().then(() => {
   desktopConfig = loadConfig();
+  applySpellcheckConfig(session.defaultSession, desktopConfig);
   setupNetworkBridge();
+  syncTray();
 
   ipcMain.handle('lurker:get-config', () => desktopConfig);
-  ipcMain.handle('lurker:set-config', (_event, next: Partial<DesktopConfig>) => {
-    desktopConfig = {
-      serverUrl:
-        typeof next.serverUrl === 'string' && next.serverUrl.trim()
-          ? next.serverUrl.trim().replace(/\/+$/, '')
-          : desktopConfig.serverUrl,
-      allowSelfSigned:
-        typeof next.allowSelfSigned === 'boolean'
-          ? next.allowSelfSigned
-          : desktopConfig.allowSelfSigned,
-      autoCheckUpdates:
-        typeof next.autoCheckUpdates === 'boolean'
-          ? next.autoCheckUpdates
-          : desktopConfig.autoCheckUpdates,
-    };
-    saveConfig(desktopConfig);
-    return desktopConfig;
-  });
-  ipcMain.handle('lurker:set-badge', (_event, count: number) => {
-    const safeCount = Math.max(0, Math.floor(count || 0));
+  ipcMain.handle('lurker:set-config', (_event, next: Partial<DesktopConfig>) =>
+    updateDesktopConfig(next || {}),
+  );
+  ipcMain.handle('lurker:get-spellcheck', () =>
+    getSpellcheckStateSnapshot(session.defaultSession, desktopConfig),
+  );
+  ipcMain.handle(
+    'lurker:set-spellcheck',
+    (_event, next: { enabled?: boolean; languages?: string[] }) => {
+      updateDesktopConfig({
+        spellcheckEnabled: next?.enabled,
+        spellcheckLanguages: next?.languages,
+      });
+      return getSpellcheckStateSnapshot(session.defaultSession, desktopConfig);
+    },
+  );
+  ipcMain.handle('lurker:add-spellcheck-word', (_event, word: string) => {
+    const clean = typeof word === 'string' ? word.trim() : '';
+    if (!clean) return false;
     try {
-      if (process.platform === 'win32') {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.setOverlayIcon(
-            safeCount > 0 ? getUnreadOverlayIcon() : null,
-            safeCount > 0 ? `${safeCount} unread` : '',
-          );
-        }
-      } else {
-        app.setBadgeCount(safeCount);
-      }
+      return Boolean(session.defaultSession.addWordToSpellCheckerDictionary(clean));
     } catch {
-      // ignore on unsupported platforms
+      return false;
     }
   });
+  ipcMain.handle(
+    'lurker:set-badge',
+    (_event, payload: number | { highlights?: number; unread?: number }) => {
+      const highlights =
+        typeof payload === 'number'
+          ? Math.max(0, Math.floor(payload || 0))
+          : Math.max(0, Math.floor(payload?.highlights || 0));
+      const unread =
+        typeof payload === 'number'
+          ? highlights
+          : Math.max(0, Math.floor(payload?.unread || 0));
+      const badgeNumber = highlights > 0 ? highlights : unread > 0 && process.platform === 'linux' ? unread : highlights;
+      lastBadgeCounts = { highlights, unread };
+      updateTrayMenu();
+      try {
+        if (process.platform === 'win32') {
+          if (mainWindow && !mainWindow.isDestroyed()) {
+            const hasAlert = highlights > 0 || unread > 0;
+            mainWindow.setOverlayIcon(
+              hasAlert ? getUnreadOverlayIcon() : null,
+              highlights > 0
+                ? `${highlights} highlight${highlights === 1 ? '' : 's'}`
+                : unread > 0
+                  ? `${unread} unread`
+                  : '',
+            );
+          }
+        } else {
+          app.setBadgeCount(badgeNumber);
+        }
+      } catch {
+        // ignore on unsupported platforms
+      }
+    },
+  );
   ipcMain.handle(
     'lurker:notify',
     (_event, payload: { title: string; body: string; bufferPath?: string }) => {
@@ -687,9 +1071,10 @@ app.whenReady().then(() => {
         icon: resolveAppIcon(),
       });
       n.on('click', () => {
-        focusMainWindow();
-        if (mainWindow && !mainWindow.isDestroyed() && payload.bufferPath) {
-          mainWindow.webContents.send('lurker:navigate', payload.bufferPath);
+        if (payload.bufferPath) {
+          sendNavigateToWindow(payload.bufferPath);
+        } else {
+          focusMainWindow();
         }
       });
       n.show();
@@ -726,6 +1111,7 @@ app.whenReady().then(() => {
   ipcMain.handle('lurker:set-menu-state', (_event, nextState: DesktopMenuState) => {
     currentMenuState = nextState || DEFAULT_MENU_STATE;
     rebuildApplicationMenu();
+    updateTrayMenu();
   });
 
   const previewCache = new EncryptedPreviewCache({
@@ -813,6 +1199,7 @@ app.whenReady().then(() => {
       saveConfig(desktopConfig);
     },
     relaunchAndQuit: (targetExecPath) => {
+      isQuitting = true;
       if (targetExecPath) {
         app.relaunch({ execPath: targetExecPath });
       } else {
@@ -821,6 +1208,7 @@ app.whenReady().then(() => {
       app.exit(0);
     },
     quitApp: () => {
+      isQuitting = true;
       app.exit(0);
     },
     openPath: (targetPath) => shell.openPath(targetPath),
@@ -842,10 +1230,12 @@ app.whenReady().then(() => {
   };
 
   app.on('before-quit', () => {
+    isQuitting = true;
     beginFastShutdown(false);
   });
 
   app.on('will-quit', () => {
+    isQuitting = true;
     beginFastShutdown(false);
   });
 
@@ -875,10 +1265,14 @@ app.whenReady().then(() => {
   }
 
   app.on('activate', () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    } else {
+      focusMainWindow();
+    }
   });
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin') app.quit();
+  if (process.platform !== 'darwin' && (!desktopConfig.closeToTray || !tray)) app.quit();
 });

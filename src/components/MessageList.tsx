@@ -7,6 +7,7 @@ import {
   ArrowUp,
   Bookmark,
   Copy,
+  Lock,
   MessageSquare,
   Reply,
   SmilePlus,
@@ -16,6 +17,7 @@ import {
 } from 'lucide-react';
 import { useBuffersStore, historyCountBy, type Buffer, type BufferMessage } from '../stores/buffers';
 import { useNetworksStore, tagSupport } from '../stores/networks';
+import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useSettingsStore } from '../stores/settings';
 import { useIgnoresStore } from '../stores/ignores';
 import { useReactionsStore } from '../stores/reactions';
@@ -34,6 +36,7 @@ import { formatTimestamp, formatDate } from '../utils/timestamp';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { openExternalUrl } from '../lib/externalUrl';
 import { resolveThemedNickColor } from '../lib/nickTheme';
+import { theirTimeTitle } from '../utils/timeZone';
 import { buildIgnoreSubmenuItem } from '../lib/ignoreMenu';
 import { jumpToMessage } from '../lib/jumpToMessage';
 import { hiddenAsThreadReply } from '../lib/threadHide';
@@ -80,6 +83,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   const redactionsByMsg = useRedactionsStore((s) => s.byMessage);
   const bookmarkedIds = useBookmarksStore((s) => s.bookmarkedIds);
   const relayBotsByKey = useRelayBotsStore((s) => s.byKey);
+  const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
   const globalIgnores = useIgnoresStore((s) => s.global);
   const byNetworkIgnores = useIgnoresStore((s) => s.byNetwork);
   const netState = useNetworksStore((s) =>
@@ -716,10 +720,18 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           const redaction = useRedactionsStore.getState().get(m as any);
           void redactionsByMsg;
           void relayBotsByKey;
+          void nickMetaByKey;
+          void netState?.userMetadata;
           const reactionGroups = m.id != null ? useReactionsStore.getState().groupsFor(m.id) : [];
           void reactionsByMsg;
           const isBookmarked = m.id != null && !!bookmarkedIds[Number(m.id)];
-          const isSystemEvent = NOISE_TYPES.has(m.type) || m.type === 'topic' || m.type === 'motd' || m.type === 'system';
+          const isSystemEvent =
+            NOISE_TYPES.has(m.type) ||
+            m.type === 'topic' ||
+            m.type === 'motd' ||
+            m.type === 'system' ||
+            m.type === 'e2e' ||
+            m.type === 'ctcp';
 
           const relayed =
             buffer.networkId != null
@@ -736,6 +748,18 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
             : !!(m as any).self;
           const relayBot = relayed ? m.nick : undefined;
           const relaySource = relayed ? relayed.source : null;
+          const authorMeta =
+            buffer.networkId != null && displayNick && !relayed
+              ? useNetworksStore.getState().metadataFor(buffer.networkId, displayNick)
+              : null;
+          const showDisplayNames =
+            useSettingsStore.getState().effective('look.nick.display_names') !== false;
+          const shownNickLabel =
+            showDisplayNames && authorMeta?.displayName ? authorMeta.displayName : displayNick;
+          const authorTimeTooltip =
+            authorMeta?.tz && !isSystemEvent && timeStr
+              ? theirTimeTitle(shownNickLabel || displayNick, timeStr, authorMeta.tz, !use24h)
+              : undefined;
 
           const replyTo = (m as any).replyTo;
           const parentRelayed =
@@ -910,6 +934,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                 <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
                   {showTimestamps && timeStr && (
                     <span
+                      title={authorTimeTooltip}
                       style={{
                         color: 'var(--fg-muted)',
                         fontSize: '0.78em',
@@ -963,23 +988,30 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                             });
                           }}
                           style={{
-                            color: resolveThemedNickColor(displayNick, displaySelf) || undefined,
+                            color:
+                              resolveThemedNickColor(displayNick, displaySelf, {
+                                networkId: buffer.networkId,
+                                relayed: Boolean(relayed),
+                              }) || undefined,
                             fontWeight: 600,
                             flexShrink: 0,
                             cursor: 'pointer',
                           }}
                         >
-                          {m.type === 'action' ? `* ${displayNick}` : `<${displayNick}>`}
+                          {m.type === 'action' ? `* ${shownNickLabel}` : `<${shownNickLabel}>`}
                         </span>
                       )}
 
                       <span
                         style={{
-                          color: isSystemEvent
-                            ? 'var(--fg-muted)'
-                            : isAlt && !isHighlight
-                              ? 'var(--alt-fg)'
-                              : 'var(--fg)',
+                          color:
+                            m.type === 'e2e' && (m as any).level === 'warn'
+                              ? 'var(--warn)'
+                              : isSystemEvent
+                                ? 'var(--fg-muted)'
+                                : isAlt && !isHighlight
+                                  ? 'var(--alt-fg)'
+                                  : 'var(--fg)',
                           fontStyle: m.type === 'action' || redaction ? 'italic' : 'normal',
                           opacity: redaction ? 0.6 : 1,
                           wordBreak: 'break-word',
@@ -987,6 +1019,14 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                           minWidth: 0,
                         }}
                       >
+                        {(m as any).e2e && !redaction && (
+                          <span title="End-to-end encrypted (RPE2E)">
+                            <Lock
+                              className="w-3 h-3 inline mr-1 opacity-65 align-[-1px]"
+                              aria-label="End-to-end encrypted"
+                            />
+                          </span>
+                        )}
                         {relaySource && !redaction && (
                           <span
                             className="relay-via"
@@ -1188,7 +1228,15 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                     )}
                   </span>
                 )}
-                <span style={{ color: resolveThemedNickColor(netState?.nick || '', true) || undefined, fontWeight: 600 }}>
+                <span
+                  style={{
+                    color:
+                      resolveThemedNickColor(netState?.nick || '', true, {
+                        networkId: buffer.networkId,
+                      }) || undefined,
+                    fontWeight: 600,
+                  }}
+                >
                   {p.kind === 'action' ? `* ${netState?.nick || 'you'}` : `<${netState?.nick || 'you'}>`}
                 </span>
                 <span style={{ color: 'var(--fg)', wordBreak: 'break-word', flex: 1, minWidth: 0 }}>

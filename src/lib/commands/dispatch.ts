@@ -13,10 +13,24 @@ import { useIgnoresStore } from '../../stores/ignores';
 import { useRelayBotsStore } from '../../stores/relayBots';
 import { useAliasesStore } from '../../stores/aliases';
 import { useConfigStore } from '../../stores/config';
+import { useDesktopUiStore } from '../../stores/desktopUi';
+import { useNickMetadataStore } from '../../stores/nickMetadata';
 import { isChannelTarget } from '../../shared/channels';
 import { resolveAliases } from '../../shared/aliases';
 import { jitsiRoomUrl } from '../../shared/jitsi';
+import { METADATA_COLOR_KEY, normalizeMetadataColor } from '../../shared/metadataKeys';
 import { parseIgnoreArgs } from '../../shared/parseIgnore';
+import { resolveNickPalette, snapNickColorToPalette } from '../nickTheme';
+import { requestE2eKeyringExport } from '../e2eKeyring';
+import {
+  ownMetadataRefusal,
+  parseAvatarCommand,
+  parseColorCommand,
+  parseDisplayNameCommand,
+  parseMetadataCommand,
+  parseTzCommand,
+} from './metadata';
+import { parseNickMetaCommand } from './nickMetadata';
 import { parseDccCommand } from './dcc';
 import { parseXdccCommand } from './xdcc';
 import { parseRelayCommand } from './relay';
@@ -80,6 +94,13 @@ const CORE_SLASH_COMMANDS: SlashCommandDef[] = [
   { name: 'relay', args: '[list|add <nick> [pattern]|remove <nick>]', description: 'Manage relay/Janus bridge bots on this network', category: 'network' },
   { name: 'alias', args: '[name [commands...]|-name]', description: 'List, define, or remove command aliases', category: 'general' },
   { name: 'unalias', args: '<name>', description: 'Remove a command alias', category: 'general' },
+  { name: 'metadata', args: '<set|del|list|clear> ...', description: 'View or set IRCv3 metadata on your nick or target', category: 'general' },
+  { name: 'displayname', args: '<name|off>', description: 'Set or clear your IRCv3 display name', category: 'general' },
+  { name: 'avatar', args: '<url|off>', description: 'Set or clear your IRCv3 avatar URL', category: 'general' },
+  { name: 'color', args: '<#rrggbb|off>', description: 'Set or clear your IRCv3 nick color preference', category: 'general' },
+  { name: 'tz', args: '<iana-zone|off>', description: 'Set or clear your IRCv3 time zone (e.g. Europe/Berlin)', category: 'general' },
+  { name: 'nickmeta', args: '<nick> [name|avatar|color|tz|-field] [value]', description: 'Set or clear private local metadata overrides on a nick', category: 'general' },
+  { name: 'e2e', args: '<on|off|mode|handshake|accept|decline|revoke|unrevoke|reverify|rotate|forget|fp|status|list|autotrust|export|import|help> ...', description: 'Manage RPE2E channel encryption & keyring', category: 'channel' },
   { name: 'say', args: '<text>', description: 'Send a plain chat message (useful in aliases)', category: 'general' },
   { name: 'jitsi', args: '[room]', description: 'Start a Jitsi Meet video call and post the link', category: 'general' },
   { name: 'rename', args: '[#chan] <#newname> [reason]', description: 'Rename an IRC channel (draft/channel-rename)', category: 'channel' },
@@ -721,6 +742,92 @@ export async function dispatchSlashCommand(
       }
       const ack = await socketSendWithAck({ type: 'raw', networkId: nid, line: parsed.line });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
+      return true;
+    }
+    case 'nickmeta': {
+      const nid = requireNet();
+      if (nid == null) return true;
+      const palette = resolveNickPalette();
+      const parsed = parseNickMetaCommand(rest, {
+        paletteSize: palette.length,
+        snap: (hex) => snapNickColorToPalette(normalizeMetadataColor(hex), palette),
+        isSelf: (nick) => networks.isOwnNick(nid, nick),
+      });
+      if ('error' in parsed) {
+        pushLocalInfo(nid, target, parsed.error);
+        return true;
+      }
+      const nickMetaStore = useNickMetadataStore.getState();
+      if (parsed.op === 'list') {
+        const entries = Object.entries(nickMetaStore.valuesFor(nid, parsed.nick) ?? {});
+        pushLocalInfo(
+          nid,
+          target,
+          entries.length
+            ? `${parsed.nick}: ${entries
+                .map(([key, value]) =>
+                  value === null
+                    ? `${key} hidden`
+                    : `${key} ${key === METADATA_COLOR_KEY ? Number(value) + 1 : value}`,
+                )
+                .join(', ')}`
+            : `You have set nothing on ${parsed.nick}.`,
+        );
+        return true;
+      }
+      if (parsed.op === 'reset') nickMetaStore.reset(nid, parsed.nick, parsed.key);
+      else nickMetaStore.set(nid, parsed.nick, parsed.key, parsed.value);
+      return true;
+    }
+    case 'metadata':
+    case 'avatar':
+    case 'displayname':
+    case 'color':
+    case 'tz': {
+      const nid = requireNet();
+      if (nid == null) return true;
+      const parsed =
+        cmd === 'avatar'
+          ? parseAvatarCommand(rest)
+          : cmd === 'displayname'
+            ? parseDisplayNameCommand(rest)
+            : cmd === 'color'
+              ? parseColorCommand(rest)
+              : cmd === 'tz'
+                ? parseTzCommand(rest)
+                : parseMetadataCommand(rest);
+      if ('error' in parsed) {
+        pushLocalInfo(nid, target, parsed.error);
+        return true;
+      }
+      const netState = networks.states[nid];
+      const refusal = parsed.write ? ownMetadataRefusal(netState) : null;
+      if (refusal) {
+        pushLocalInfo(nid, target, `/${cmd}: ${refusal}.`);
+        return true;
+      }
+      const ack = await socketSendWithAck({ type: 'raw', networkId: nid, line: parsed.line });
+      if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
+      return true;
+    }
+    case 'e2e': {
+      const nid = requireNet();
+      if (nid == null) return true;
+      const sub = (parts[0] || '').toLowerCase();
+      if (sub === 'export') {
+        if (!requestE2eKeyringExport(nid)) {
+          pushLocalInfo(nid, target, '/e2e export: not connected to the Lurker server.');
+        }
+        return true;
+      }
+      if (sub === 'import') {
+        useDesktopUiStore.getState().requestE2eImport(nid);
+        return true;
+      }
+      const sent = socketSend({ type: 'e2e', networkId: nid, target, args: rest });
+      if (!sent) {
+        pushLocalInfo(nid, target, '/e2e: not connected to the Lurker server.');
+      }
       return true;
     }
     case 'commands':

@@ -4,6 +4,9 @@
 import { create } from 'zustand';
 import { api } from '../api';
 import { recordRecent, type RecentBuffers } from '../utils/recentBuffers';
+import type { NetworkPreset } from '../utils/builtinNetworks';
+
+export type { NetworkPreset };
 
 interface RecentBuffersState {
   keys: string[];
@@ -27,17 +30,13 @@ export const useRecentBuffersStore = create<RecentBuffersState>((set, get) => ({
   reset: () => set({ keys: [] }),
 }));
 
-export interface NetworkPreset {
-  id: string;
-  name: string;
-  host: string;
-  port: number;
-  tls: boolean;
-  [key: string]: unknown;
+function countOrNull(v: unknown): number | null {
+  return typeof v === 'number' && Number.isFinite(v) ? v : null;
 }
 
 interface NetworkPresetsState {
   presets: NetworkPreset[];
+  allowUserDefined: boolean;
   loaded: boolean;
   fetchAll: () => Promise<void>;
   reset: () => void;
@@ -45,15 +44,40 @@ interface NetworkPresetsState {
 
 export const useNetworkPresetsStore = create<NetworkPresetsState>((set, get) => ({
   presets: [],
+  allowUserDefined: true,
   loaded: false,
   fetchAll: async () => {
     if (get().loaded) return;
     try {
-      const { presets } = await api('/api/network-presets');
-      set({ presets: presets || [], loaded: true });
+      const data = await api<{ presets?: Array<Record<string, unknown>>; allowUserDefined?: boolean }>(
+        '/api/network-presets',
+      );
+      const presets: NetworkPreset[] = (data.presets ?? []).map((p) => ({
+        instanceId: Number(p.id),
+        name: String(p.name || ''),
+        host: String(p.host || ''),
+        port: Number(p.port || 6697),
+        tls: !!p.tls,
+        saslLikelyRequired: !!p.saslLikelyRequired,
+        recommendedChannels: Array.isArray(p.channels)
+          ? p.channels.filter((c): c is string => typeof c === 'string')
+          : [],
+        website: '',
+        users: countOrNull(p.users),
+        channels: countOrNull(p.channelCount),
+        tags: Array.isArray(p.tags)
+          ? p.tags.filter((t): t is string => typeof t === 'string')
+          : [],
+        isInstance: true,
+      }));
+      set({
+        presets,
+        allowUserDefined: data.allowUserDefined !== false,
+        loaded: true,
+      });
     } catch {
       set({ loaded: true });
     }
   },
-  reset: () => set({ presets: [], loaded: false }),
+  reset: () => set({ presets: [], allowUserDefined: true, loaded: false }),
 }));

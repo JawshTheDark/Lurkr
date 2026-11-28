@@ -8,6 +8,7 @@ import { isThemeSafeMode, useCustomThemeStore, type CustomThemeConfig } from '..
 import { useViewport } from './useViewport';
 import { usePrefersDark } from '../utils/prefersDark';
 import { contrastRatio, parseComputedRgb, parseHex } from '../lib/color';
+import { bumpThemeEpoch } from '../lib/cssColor';
 
 export const COLOR_VARS: Record<string, string> = {
   'look.color.bg': '--bg',
@@ -234,5 +235,6 @@ export function useTheme(): void {
 
     upsertStyleTag(SURFACE_STYLE_ID, customEnabled ? buildSurfaceRules(customConfig) : '');
     upsertStyleTag(CUSTOM_CSS_STYLE_ID, customEnabled ? customConfig.customCss : '');
+    bumpThemeEpoch();
   }, [values, savedThemes, customConfig, isMobile, prefersDark]);
 }

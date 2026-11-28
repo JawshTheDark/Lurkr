@@ -758,7 +758,7 @@ export const REGISTRY: readonly SettingOption[] = Object.freeze([
     category: 'appearance',
     group: 'nicks',
     type: 'enum',
-    choices: ['djb2-32'],
+    choices: ['djb2-32', 'sum'],
     default: 'djb2-32',
     description: 'Hash algorithm used to map nicknames to palette colors.',
   },

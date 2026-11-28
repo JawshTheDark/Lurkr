@@ -4,6 +4,7 @@
 import { registerSessionReset } from './sessionReset';
 import { clearPreviewCache } from '../hooks/useLinkPreview';
 import { resetPendingJump } from '../lib/jumpToMessage';
+import { cancelPendingNotificationJump } from '../lib/notificationRoute';
 import { useAdminStore } from './admin';
 import { useAuthStore } from './auth';
 import { useAvatarSetsStore } from './avatarSets';
@@ -21,12 +22,13 @@ import { useIgnoresStore } from './ignores';
 import { useInputHistoryStore } from './inputHistory';
 import { useNavHistoryStore } from './navHistory';
 import { useNetworksStore } from './networks';
+import { useNickMetadataStore } from './nickMetadata';
 import { useNickNotesStore } from './nickNotes';
 import { useNicklistCollapseStore } from './nicklistCollapse';
 import { useOperStore } from './oper';
 import { usePinsStore } from './pins';
 import { useReactionsStore } from './reactions';
-import { useRecentBuffersStore } from './recentBuffers';
+import { useRecentBuffersStore, useNetworkPresetsStore } from './recentBuffers';
 import { useRedactionsStore } from './redactions';
 import { useRelayBotsStore } from './relayBots';
 import { useSearchStore } from './search';
@@ -64,12 +66,14 @@ export function registerAllSessionResets(): void {
     useInputHistoryStore.getState().reset();
     useNavHistoryStore.getState().reset();
     useNetworksStore.getState().reset();
+    useNickMetadataStore.getState().resetAll();
     useNickNotesStore.getState().reset();
     useNicklistCollapseStore.getState().reset();
     useOperStore.getState().reset();
     usePinsStore.getState().reset();
     useReactionsStore.getState().reset();
     useRecentBuffersStore.getState().reset();
+    useNetworkPresetsStore.getState().reset();
     useRedactionsStore.getState().reset();
     useRelayBotsStore.getState().reset();
     useSearchStore.getState().reset();
@@ -85,5 +89,6 @@ export function registerAllSessionResets(): void {
     useScrollStateStore.getState().reset();
     clearPreviewCache();
     resetPendingJump();
+    cancelPendingNotificationJump();
   });
 }

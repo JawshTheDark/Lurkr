@@ -9,6 +9,7 @@ import {
   ChevronRight,
   FolderUp,
   Hash,
+  Lock,
   MessageSquare,
   Pencil,
   Pin,
@@ -28,12 +29,15 @@ import { useBuffersStore, bufferKey, type Buffer } from '../stores/buffers';
 import { useFavoritesStore } from '../stores/favorites';
 import { usePinsStore } from '../stores/pins';
 import { useDraftStore } from '../stores/drafts';
+import { useE2eChannelsStore } from '../stores/e2eChannels';
 import { useHighlightsStore } from '../stores/highlights';
 import { useDccStore } from '../stores/dcc';
 import { useConfigStore } from '../stores/config';
 import { useAuthStore } from '../stores/auth';
 import { useIgnoresStore } from '../stores/ignores';
 import { useSettingsStore } from '../stores/settings';
+import { useDesktopUiStore } from '../stores/desktopUi';
+import { ownMetadataRefusal } from '../lib/commands/metadata';
 import { SYSTEM_KEY } from '../lib/virtualBuffers';
 import { socketSend } from '../services/socketBus';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -68,6 +72,8 @@ export const BufferList: React.FC<BufferListProps> = ({
   const buffers = useBuffersStore((s) => s.buffers);
   const favorites = useFavoritesStore((s) => s.entries);
   const pinsByNet = usePinsStore((s) => s.byNetwork);
+  const e2eByNet = useE2eChannelsStore((s) => s.byNetwork);
+  void e2eByNet;
   const drafts = useDraftStore((s) => s.drafts);
   const replies = useDraftStore((s) => s.replies);
   const highlightUnread = useHighlightsStore((s) => s.unread);
@@ -176,6 +182,30 @@ export const BufferList: React.FC<BufferListProps> = ({
             ]
         : []),
       { divider: true },
+      ...(networks.length > 1
+        ? (() => {
+            const idx = networks.findIndex((n) => n.id === net.id);
+            const moveBy = (delta: number) => {
+              const nextIdx = idx + delta;
+              if (idx < 0 || nextIdx < 0 || nextIdx >= networks.length) return;
+              const ids = networks.map((n) => n.id);
+              const [moved] = ids.splice(idx, 1);
+              ids.splice(nextIdx, 0, moved);
+              void useNetworksStore.getState().reorder(ids);
+            };
+            return [
+              ...(idx > 0 ? [{ label: 'Move Network Up', onClick: () => moveBy(-1) }] : []),
+              ...(idx >= 0 && idx < networks.length - 1
+                ? [{ label: 'Move Network Down', onClick: () => moveBy(1) }]
+                : []),
+            ];
+          })()
+        : []),
+      {
+        label: 'Edit IRCv3 Profile…',
+        disabled: Boolean(ownMetadataRefusal(states[net.id])),
+        onClick: () => useDesktopUiStore.getState().openProfileEditor(net.id),
+      },
       {
         label: 'Edit Network…',
         onClick: () => onOpenNetworkModal(net),
@@ -315,6 +345,10 @@ export const BufferList: React.FC<BufferListProps> = ({
     const isPinned =
       buf.networkId != null &&
       (pinsByNet[buf.networkId] || []).some((p) => p.toLowerCase() === buf.target.toLowerCase());
+    const isE2e =
+      buf.networkId != null &&
+      buf.kind === 'channel' &&
+      useE2eChannelsStore.getState().isEnabled(buf.networkId, buf.target);
     const muted =
       buf.networkId != null &&
       buf.kind === 'channel' &&
@@ -375,6 +409,11 @@ export const BufferList: React.FC<BufferListProps> = ({
           )}
         </span>
         {isPinned && <Pin size={11} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} />}
+        {isE2e && (
+          <span title="End-to-end encrypted (RPE2E)" style={{ display: 'flex', flexShrink: 0 }}>
+            <Lock size={11} style={{ color: 'var(--good)' }} />
+          </span>
+        )}
         {hasDraft && <Pencil size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
         {(() => {
           if (!showTyping || buf.networkId === null || buf.target.startsWith(':')) return null;

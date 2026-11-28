@@ -10,6 +10,18 @@ import type { UpdateStateSnapshot } from './updater.js';
 export interface DesktopConfig {
   serverUrl: string;
   allowSelfSigned: boolean;
+  autoCheckUpdates?: boolean;
+  closeToTray?: boolean;
+  trayEnabled?: boolean;
+  spellcheckEnabled?: boolean;
+  spellcheckLanguages?: string[];
+}
+
+export interface DesktopSpellcheckState {
+  enabled: boolean;
+  languages: string[];
+  availableLanguages: string[];
+  platformSupported: boolean;
 }
 
 export interface DesktopAppInfo {
@@ -31,8 +43,20 @@ contextBridge.exposeInMainWorld('lurkerDesktop', {
   getConfig: (): Promise<DesktopConfig> => ipcRenderer.invoke('lurker:get-config'),
   setConfig: (next: Partial<DesktopConfig>): Promise<DesktopConfig> =>
     ipcRenderer.invoke('lurker:set-config', next),
+  onConfigUpdated: (cb: (cfg: DesktopConfig) => void): (() => void) => {
+    const handler = (_event: Electron.IpcRendererEvent, cfg: DesktopConfig) => cb(cfg);
+    ipcRenderer.on('lurker:config-updated', handler);
+    return () => ipcRenderer.removeListener('lurker:config-updated', handler);
+  },
   getAppInfo: (): Promise<DesktopAppInfo> => ipcRenderer.invoke('lurker:get-app-info'),
-  setBadge: (count: number): Promise<void> => ipcRenderer.invoke('lurker:set-badge', count),
+  setBadge: (count: number | { highlights: number; unread?: number }): Promise<void> =>
+    ipcRenderer.invoke('lurker:set-badge', count),
+  getSpellcheckState: (): Promise<DesktopSpellcheckState> =>
+    ipcRenderer.invoke('lurker:get-spellcheck'),
+  setSpellcheck: (next: { enabled?: boolean; languages?: string[] }): Promise<DesktopSpellcheckState> =>
+    ipcRenderer.invoke('lurker:set-spellcheck', next),
+  addWordToDictionary: (word: string): Promise<boolean> =>
+    ipcRenderer.invoke('lurker:add-spellcheck-word', word),
   notify: (payload: { title: string; body: string; bufferPath?: string }): Promise<void> =>
     ipcRenderer.invoke('lurker:notify', payload),
   openExternal: (url: string): Promise<void> => ipcRenderer.invoke('lurker:open-external', url),

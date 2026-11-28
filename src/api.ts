@@ -129,16 +129,37 @@ export interface UpdateStateSnapshot {
   error: string | null;
 }
 
+export interface DesktopConfig {
+  serverUrl: string;
+  allowSelfSigned: boolean;
+  autoCheckUpdates?: boolean;
+  closeToTray?: boolean;
+  trayEnabled?: boolean;
+  spellcheckEnabled?: boolean;
+  spellcheckLanguages?: string[];
+}
+
+export interface DesktopSpellcheckState {
+  enabled: boolean;
+  languages: string[];
+  availableLanguages: string[];
+  platformSupported: boolean;
+}
+
 export interface DesktopBridge {
   isElectron: boolean;
   platform: string;
-  getConfig: () => Promise<{ serverUrl: string; allowSelfSigned: boolean }>;
-  setConfig: (next: Partial<{ serverUrl: string; allowSelfSigned: boolean }>) => Promise<{
-    serverUrl: string;
-    allowSelfSigned: boolean;
-  }>;
+  getConfig: () => Promise<DesktopConfig>;
+  setConfig: (next: Partial<DesktopConfig>) => Promise<DesktopConfig>;
+  onConfigUpdated?: (cb: (cfg: DesktopConfig) => void) => () => void;
   getAppInfo?: () => Promise<DesktopAppInfo>;
-  setBadge: (count: number) => Promise<void>;
+  setBadge: (count: number | { highlights: number; unread?: number }) => Promise<void>;
+  getSpellcheckState?: () => Promise<DesktopSpellcheckState>;
+  setSpellcheck?: (next: {
+    enabled?: boolean;
+    languages?: string[];
+  }) => Promise<DesktopSpellcheckState>;
+  addWordToDictionary?: (word: string) => Promise<boolean>;
   notify: (payload: { title: string; body: string; bufferPath?: string }) => Promise<void>;
   openExternal: (url: string) => Promise<void>;
   readClipboardImage?: () => Promise<{ data: Uint8Array; mime: string; filename: string } | null>;

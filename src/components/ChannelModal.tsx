@@ -2,16 +2,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { X } from 'lucide-react';
+import { Lock, X } from 'lucide-react';
 import { AppModal } from './AppModal';
 import { ChannelModeRow } from './ChannelModeRow';
 import { LinkedText } from './LinkedText';
 import { useBuffersStore } from '../stores/buffers';
 import { useNetworksStore } from '../stores/networks';
 import { useChannelNotifyStore } from '../stores/channelNotify';
+import { useE2eChannelsStore } from '../stores/e2eChannels';
 import { useIgnoresStore } from '../stores/ignores';
 import { onIrcEvent, onSocketOpen } from '../services/socket';
-import { socketSendWithAck } from '../services/socketBus';
+import { socketSend, socketSendWithAck } from '../services/socketBus';
 import { getChannelNotifyRung, setChannelNotifyRung, type ChannelNotifyRung } from '../lib/channelNotifyRung';
 import {
   buildCapabilityContext,
@@ -179,6 +180,12 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
   errorsLenRef.current = errorsSeen.length;
 
   const canonicalTarget = buffer?.target || target;
+  const e2eEnabled = useE2eChannelsStore((s) =>
+    networkId != null ? s.isEnabled(networkId, canonicalTarget) : false,
+  );
+  const netConnected = useNetworksStore((s) =>
+    networkId != null ? s.states[networkId]?.state === 'connected' : false,
+  );
 
   // Reset modal session state whenever closed or switching channels
   useEffect(() => {
@@ -948,6 +955,97 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
             {activeRungMeta && (
               <p className="m-0 text-xs text-[var(--fg-muted)]">{activeRungMeta.hint}</p>
             )}
+          </section>
+
+          <hr className="channel-divider" />
+
+          {/* End-to-End Encryption (RPE2E) */}
+          <section className="channel-section">
+            <div className="channel-section-header">
+              <span className="channel-section-label flex items-center gap-1.5">
+                <Lock className="w-3.5 h-3.5" />
+                <span>End-to-End Encryption (RPE2E)</span>
+              </span>
+              <span
+                className={`text-[11px] font-medium ${
+                  e2eEnabled ? 'text-emerald-400' : 'text-[var(--fg-muted)]'
+                }`}
+              >
+                {e2eEnabled ? 'Enabled' : 'Disabled'}
+              </span>
+            </div>
+            <div className="btn-bar flex-wrap">
+              <button
+                type="button"
+                disabled={networkId == null || !netConnected}
+                onClick={() =>
+                  networkId != null &&
+                  socketSend({
+                    type: 'e2e',
+                    networkId,
+                    target: canonicalTarget,
+                    args: e2eEnabled ? `off ${canonicalTarget}` : `on ${canonicalTarget}`,
+                  })
+                }
+              >
+                {e2eEnabled ? 'Disable E2E' : 'Enable E2E'}
+              </button>
+              {(['normal', 'auto', 'quiet'] as const).map((mode) => (
+                <button
+                  key={mode}
+                  type="button"
+                  disabled={networkId == null || !netConnected}
+                  title={`Set ${canonicalTarget} handshake mode to ${mode}`}
+                  onClick={() =>
+                    networkId != null &&
+                    socketSend({
+                      type: 'e2e',
+                      networkId,
+                      target: canonicalTarget,
+                      args: `mode ${canonicalTarget} ${mode}`,
+                    })
+                  }
+                >
+                  Mode: {mode}
+                </button>
+              ))}
+              {e2eEnabled && (
+                <button
+                  type="button"
+                  disabled={networkId == null || !netConnected}
+                  onClick={() =>
+                    networkId != null &&
+                    socketSend({
+                      type: 'e2e',
+                      networkId,
+                      target: canonicalTarget,
+                      args: `rotate ${canonicalTarget}`,
+                    })
+                  }
+                >
+                  Rotate Key
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={networkId == null || !netConnected}
+                onClick={() =>
+                  networkId != null &&
+                  socketSend({
+                    type: 'e2e',
+                    networkId,
+                    target: canonicalTarget,
+                    args: `status ${canonicalTarget}`,
+                  })
+                }
+              >
+                Check Status
+              </button>
+            </div>
+            <p className="m-0 text-xs text-[var(--fg-muted)]">
+              RPE2E encrypts messages sent in this channel for trusted session peers. Use{' '}
+              <code>/e2e help</code> for peer verification &amp; handshake commands.
+            </p>
           </section>
 
           {saveError && (

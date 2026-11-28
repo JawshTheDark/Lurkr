@@ -5,6 +5,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { EncryptedPreviewCachePanel } from '../components/EncryptedPreviewCachePanel';
 import { DesktopUpdaterPanel } from '../components/DesktopUpdaterPanel';
+import { DesktopIntegrationPanel } from '../components/DesktopIntegrationPanel';
 import { IgnoreRulesPanel } from '../components/IgnoreRulesPanel';
 import {
   ArrowLeft,
@@ -13,8 +14,10 @@ import {
   Shield,
   ShieldOff,
   Download,
+  Lock,
   Server,
   KeyRound,
+  Monitor,
   Plus,
   Trash2,
   Sliders,
@@ -23,6 +26,7 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { ThemeStudio } from '../components/ThemeStudio';
+import { importE2eKeyringFile, requestE2eKeyringExport } from '../lib/e2eKeyring';
 import { ColorListEditor, SmartColorControl } from '../components/SmartColorControl';
 import { COLOR_VARS } from '../hooks/useTheme';
 import { useSettingsStore } from '../stores/settings';
@@ -53,6 +57,7 @@ type SectionId =
   | '_relays'
   | '_security'
   | '_export'
+  | '_desktop'
   | '_connection';
 
 export const SettingsView: React.FC = () => {
@@ -325,6 +330,9 @@ export const SettingsView: React.FC = () => {
             { id: '_relays', label: 'Relay / Janus Bots', icon: Radio },
             { id: '_security', label: 'Security & Passkeys', icon: Shield },
             { id: '_export', label: 'Data Export / Import', icon: Download },
+            ...(typeof window !== 'undefined' && window.lurkerDesktop
+              ? [{ id: '_desktop', label: 'Desktop & Tray', icon: Monitor }]
+              : []),
             { id: '_connection', label: 'Server Connection', icon: Server },
             { id: '_updates', label: 'Desktop Updates', icon: RefreshCw },
           ].map((item) => {
@@ -556,6 +564,55 @@ export const SettingsView: React.FC = () => {
                   className="text-xs"
                 />
               </div>
+
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] p-4 space-y-3">
+                <div className="flex items-center gap-2 text-sm font-medium">
+                  <Lock className="w-4 h-4 text-[var(--accent)]" />
+                  <span>RPE2E Encryption Keyring</span>
+                </div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Back up or restore a network’s RPE2E keyring (.json). Keep exported files private
+                  because they include your signing/encryption keys.
+                </p>
+                {networks.length === 0 ? (
+                  <p className="text-xs text-[var(--text-muted)]">Add a network first.</p>
+                ) : (
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      aria-label="Keyring network"
+                      value={relayNetId || networks[0].id}
+                      onChange={(e) => setRelayNetId(Number(e.target.value))}
+                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs"
+                    >
+                      {networks.map((n) => (
+                        <option key={n.id} value={n.id}>
+                          {n.name}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => requestE2eKeyringExport(relayNetId || networks[0].id)}
+                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white"
+                    >
+                      Export Keyring (.json)
+                    </button>
+                    <label className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs cursor-pointer hover:bg-[var(--bg-hover)]">
+                      <span>Import Keyring…</span>
+                      <input
+                        type="file"
+                        accept=".json,application/json"
+                        className="hidden"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void importE2eKeyringFile(relayNetId || networks[0].id, f);
+                        }}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
@@ -753,6 +810,13 @@ export const SettingsView: React.FC = () => {
                   </div>
                 </>
               )}
+            </div>
+          )}
+
+          {section === '_desktop' && (
+            <div className="space-y-4">
+              <h2 className="text-lg font-semibold">Desktop Integration & Spellchecker</h2>
+              <DesktopIntegrationPanel />
             </div>
           )}
 

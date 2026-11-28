@@ -1,27 +1,17 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-// `/metadata`, `/avatar` and `/displayname` (IRCv3 draft/metadata-2, #607):
-// the lines they put on the wire. Pure, like the other command helpers. The
-// server echoes the reply (a 761 per key, or a FAIL) where a /command's reply
-// goes, so nothing here needs an answer.
-//
-//   /metadata set <key> <value>      METADATA * SET <key> :<value>
-//   /metadata del <key>              METADATA * SET <key>        (no value unsets)
-//   /metadata list [nick|#chan]      METADATA <target> LIST
-//   /metadata clear                  METADATA * CLEAR
-//   /avatar <url> | off              the avatar key
-//   /displayname <name> | off        the display-name key
-//
-// A change to our own keys says what it writes too (#1189): the server saves
-// it from the answer, and the client refuses it where it can't go.
+// `/metadata`, `/avatar`, `/displayname`, `/color`, and `/tz` (IRCv3 draft/metadata-2).
 
 import {
+  METADATA_COLOR_KEY,
   METADATA_KEY_RE,
+  METADATA_TZ_KEY,
+  normalizeMetadataColor,
+  normalizeTimeZone,
   ownMetadataRefusal as refusalFor,
   type OwnMetadataWrite,
-} from '../../shared/metadataKeys.js';
-import type { NetworkState } from '../../stores/networks.js';
+} from '../../shared/metadataKeys';
 
 export type MetadataCommand = { line: string; write?: OwnMetadataWrite } | { error: string };
 
@@ -39,12 +29,12 @@ function setLine(key: string, value: string | null): MetadataCommand {
   };
 }
 
-/** Why our own metadata can't be set on this network now, or null when it can. */
-export function ownMetadataRefusal(state: NetworkState | undefined): string | null {
-  return refusalFor(state?.state === 'connected', state?.metadataLimits);
+export function ownMetadataRefusal(
+  netState: { state?: string; metadataLimits?: { maxKeys: number | null } | null } | null | undefined,
+): string | null {
+  return refusalFor(netState?.state === 'connected', netState?.metadataLimits);
 }
 
-/** `/metadata <sub> …` → the wire line, or what to tell the user. */
 export function parseMetadataCommand(argLine: string): MetadataCommand {
   const trimmed = argLine.trim();
   const space = trimmed.search(/\s/);
@@ -73,7 +63,6 @@ export function parseMetadataCommand(argLine: string): MetadataCommand {
   }
 }
 
-/** `/avatar <url>` or `/avatar off`. */
 export function parseAvatarCommand(argLine: string): MetadataCommand {
   const value = argLine.trim();
   if (!value) return { error: 'usage: /avatar <https://…/image.png> · /avatar off' };
@@ -90,10 +79,27 @@ export function parseAvatarCommand(argLine: string): MetadataCommand {
   return setLine('avatar', value);
 }
 
-/** `/displayname <name>` or `/displayname off`. */
 export function parseDisplayNameCommand(argLine: string): MetadataCommand {
   const value = argLine.trim();
   if (!value) return { error: 'usage: /displayname <name> · /displayname off' };
   if (value.toLowerCase() === 'off') return setLine('display-name', null);
   return setLine('display-name', value);
+}
+
+export function parseColorCommand(argLine: string): MetadataCommand {
+  const value = argLine.trim();
+  if (!value) return { error: 'usage: /color <#rrggbb> · /color off' };
+  if (value.toLowerCase() === 'off') return setLine(METADATA_COLOR_KEY, null);
+  const hex = normalizeMetadataColor(value);
+  return hex ? setLine(METADATA_COLOR_KEY, hex) : { error: 'the color must be a hex: #rrggbb' };
+}
+
+export function parseTzCommand(argLine: string): MetadataCommand {
+  const value = argLine.trim();
+  if (!value) return { error: 'usage: /tz <zone, like Europe/Berlin> · /tz off' };
+  if (value.toLowerCase() === 'off') return setLine(METADATA_TZ_KEY, null);
+  const zone = normalizeTimeZone(value);
+  return zone
+    ? setLine(METADATA_TZ_KEY, zone)
+    : { error: `"${value}" isn't a time zone (like Europe/Berlin)` };
 }

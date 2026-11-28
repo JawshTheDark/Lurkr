@@ -65,7 +65,7 @@ describe('WHOIS store & modal', () => {
       useWhoisStore.getState().request(1, '=Jawsh');
     });
 
-    expect(sent).toEqual([{ type: 'raw', networkId: 1, line: 'WHOIS Jawsh' }]);
+    expect(sent).toEqual([{ type: 'raw', networkId: 1, line: 'WHOIS Jawsh', profile: true }]);
     expect(container.textContent).toContain('Querying WHOIS...');
 
     // Server emits irc-framework `whois_result` with nested `whois` object and space-separated channels string.
@@ -363,5 +363,99 @@ describe('WHOIS store & modal', () => {
       });
     });
     expect(container.textContent).toContain('PeerNick is not online');
+  });
+
+  it('displays local time, certfps, country, other WHOIS lines, NickMetadataEditor, and Edit Profile on self', () => {
+    useNetworksStore.setState({
+      networks: [
+        {
+          id: 1,
+          name: 'Libera.Chat',
+          host: 'irc.libera.chat',
+          port: 6697,
+          nick: 'Jawsh',
+          tls: true,
+        },
+      ],
+    });
+    useNetworksStore.getState().applySnapshot([
+      {
+        networkId: 1,
+        channels: [],
+        state: 'connected',
+        nick: 'Jawsh',
+        metadataLimits: { maxSubs: 10, maxKeys: 10, maxValueBytes: 2048, beforeConnect: false },
+      },
+    ]);
+    useNetworksStore.getState().applyUserMetadata(1, 'PeerNick', {
+      displayName: 'Peer Original',
+      tz: 'Europe/Berlin',
+      color: '#ff3300',
+    });
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(WhoisModal));
+      useWhoisStore.getState().request(1, 'PeerNick');
+      useWhoisStore.getState().applyResult({
+        networkId: 1,
+        whois: {
+          nick: 'PeerNick',
+          ident: 'peer',
+          hostname: 'peer.net',
+          server: 'irc.libera.chat',
+          country: 'Germany',
+          certfps: ['fp-one-sha256', 'fp-two-sha512'],
+          other: ['is using a verified client', 'custom line two'],
+        },
+      });
+    });
+
+    expect(container.textContent).toContain('Local Time');
+    expect(container.textContent).toContain('Europe/Berlin');
+    expect(container.textContent).toContain('Germany');
+    expect(container.textContent).toContain('fp-one-sha256');
+    expect(container.textContent).toContain('fp-two-sha512');
+    expect(container.textContent).toContain('is using a verified client');
+    expect(container.textContent).toContain('Private Metadata Overrides');
+
+    // Open metadata override dropdown -> hide avatar
+    const addMetaBtn = container.querySelector('button[data-add="metadata"]') as HTMLButtonElement;
+    expect(addMetaBtn).toBeTruthy();
+    act(() => {
+      addMetaBtn.click();
+    });
+    const select = container.querySelector('select[aria-label="Metadata field"]') as HTMLSelectElement;
+    act(() => {
+      select.value = 'avatar';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    const hideBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Hide avatar'),
+    ) as HTMLButtonElement;
+    act(() => {
+      hideBtn.click();
+    });
+    expect(sent).toContainEqual({
+      type: 'set-nick-metadata',
+      networkId: 1,
+      nick: 'PeerNick',
+      key: 'avatar',
+      value: null,
+    });
+
+    // Self WHOIS exposes Edit Profile…
+    act(() => {
+      useWhoisStore.getState().request(1, 'Jawsh');
+      useWhoisStore.getState().applyResult({
+        networkId: 1,
+        whois: { nick: 'Jawsh', ident: 'jawsh', hostname: 'lurker.dev', server: 'irc.libera.chat' },
+      });
+    });
+    const editProfileBtn = Array.from(container.querySelectorAll('button')).find((b) =>
+      b.textContent?.includes('Edit Profile'),
+    ) as HTMLButtonElement | undefined;
+    expect(editProfileBtn).toBeDefined();
+    expect(editProfileBtn!.disabled).toBe(false);
   });
 });

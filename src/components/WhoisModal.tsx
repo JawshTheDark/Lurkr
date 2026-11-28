@@ -19,27 +19,34 @@ import {
   ShieldOff,
   Trash2,
   User,
+  UserPen,
 } from 'lucide-react';
 import { AppModal } from './AppModal';
 import { LinkedText } from './LinkedText';
+import { NickMetadataEditor } from './NickMetadataEditor';
+import { ownMetadataRefusal } from '../lib/commands/metadata';
 import { openExternalUrl, resolveExternalHref } from '../lib/externalUrl';
 import type { PrefixMode } from '../shared/channelModes';
 import { useBuffersStore } from '../stores/buffers';
 import { useConfigStore } from '../stores/config';
 import { useDccStore } from '../stores/dcc';
+import { useDesktopUiStore } from '../stores/desktopUi';
 import { type IgnoreEntry, useIgnoresStore } from '../stores/ignores';
 import {
   isNetworkOper,
   type PeerPresenceEntry,
   useNetworksStore,
 } from '../stores/networks';
+import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useNickNotesStore } from '../stores/nickNotes';
 import { useOperStore } from '../stores/oper';
 import { useRelayBotsStore } from '../stores/relayBots';
+import { useSettingsStore } from '../stores/settings';
 import { normalizeWhoisChannels, useWhoisStore, type WhoisResult } from '../stores/whois';
 import { prefixClass, splitChannelToken } from '../utils/memberPrefix';
 import { resolveThemedNickColor } from '../lib/nickTheme';
 import { isPeerAway, isPeerOffline, isPeerOnline } from '../utils/peerPresence';
+import { is12Hour, timeInZone } from '../utils/timeZone';
 
 const EMPTY_IGNORES: IgnoreEntry[] = [];
 const SUBTLE_BORDER = 'color-mix(in srgb, var(--fg) 14%, var(--border))';
@@ -356,6 +363,9 @@ export const WhoisModal: React.FC = () => {
   const result = useWhoisStore((s) => s.result);
 
   const netState = useNetworksStore((s) => (networkId != null ? s.states[networkId] : undefined));
+  const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
+  void nickMetaByKey;
+  const timeFormat = useSettingsStore((s) => s.effective('look.buffer.time_format')) as string;
   const networkName = useNetworksStore((s) =>
     networkId != null ? s.networks.find((n) => n.id === networkId)?.name : undefined,
   );
@@ -485,9 +495,24 @@ export const WhoisModal: React.FC = () => {
     : typeof result?.special === 'string' && result.special.trim()
       ? [result.special.trim()]
       : [];
+  const certfps = Array.isArray(result?.certfps)
+    ? result.certfps.map((s) => String(s).trim()).filter(Boolean)
+    : typeof result?.certfp === 'string' && result.certfp.trim()
+      ? [result.certfp.trim()]
+      : [];
+  const country =
+    typeof result?.country === 'string' && result.country.trim()
+      ? result.country.trim()
+      : null;
+  const otherLines = Array.isArray(result?.other)
+    ? result.other.map((s) => String(s).trim()).filter(Boolean)
+    : typeof result?.other === 'string' && result.other.trim()
+      ? [result.other.trim()]
+      : [];
+  const localTime = timeInZone(Date.now(), meta?.tz, is12Hour(timeFormat));
 
   const presence = presenceInfo(peer, result);
-  const userTint = resolveThemedNickColor(resolvedNick, isSelf) || 'var(--accent)';
+  const userTint = resolveThemedNickColor(resolvedNick, isSelf, { networkId }) || 'var(--accent)';
   const homepageHref = useMemo(() => {
     const raw = meta?.homepage?.trim();
     if (!raw) return null;
@@ -550,6 +575,23 @@ export const WhoisModal: React.FC = () => {
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>Refresh</span>
         </button>
+
+        {isSelf && (
+          <button
+            type="button"
+            disabled={Boolean(ownMetadataRefusal(netState))}
+            title={ownMetadataRefusal(netState) ?? 'Edit your IRCv3 profile on this network'}
+            onClick={() => {
+              useWhoisStore.getState().close();
+              useDesktopUiStore.getState().openProfileEditor(networkId);
+            }}
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90 disabled:opacity-50"
+            style={BUTTON_STYLE}
+          >
+            <UserPen className="w-3.5 h-3.5" />
+            <span>Edit Profile…</span>
+          </button>
+        )}
 
         {!isSelf && (
           <>
@@ -648,6 +690,7 @@ export const WhoisModal: React.FC = () => {
       meta?.displayName ||
       meta?.pronouns ||
       meta?.status ||
+      localTime ||
       meta?.homepage ||
       resolvedAccount ||
       result?.registered_nick,
@@ -657,12 +700,14 @@ export const WhoisModal: React.FC = () => {
       actualHostIp ||
       actualUsername ||
       asn ||
+      country ||
       result?.server ||
       result?.modes ||
       idleFormatted ||
       signonInfo ||
-      result?.certfp ||
-      specialLines.length > 0,
+      certfps.length > 0 ||
+      specialLines.length > 0 ||
+      otherLines.length > 0,
   );
 
   return (
@@ -886,6 +931,14 @@ export const WhoisModal: React.FC = () => {
                 )}
                 {meta?.pronouns && <DetailRow label="Pronouns">{meta.pronouns}</DetailRow>}
                 {meta?.status && <DetailRow label="Status">{meta.status}</DetailRow>}
+                {localTime && (
+                  <DetailRow label="Local Time">
+                    <span>{localTime}</span>
+                    {meta?.tz && (
+                      <span className="ml-1.5 text-[11px] text-[var(--fg-muted)]">({meta.tz})</span>
+                    )}
+                  </DetailRow>
+                )}
                 {meta?.homepage && (
                   <DetailRow label="Homepage">
                     {homepageHref ? (
@@ -952,6 +1005,7 @@ export const WhoisModal: React.FC = () => {
                   </DetailRow>
                 )}
                 {asn && <DetailRow label="ASN" mono>{asn}</DetailRow>}
+                {country && <DetailRow label="Country">{country}</DetailRow>}
                 {result.server && (
                   <DetailRow label="Server">
                     {result.server}
@@ -974,24 +1028,35 @@ export const WhoisModal: React.FC = () => {
                     )}
                   </DetailRow>
                 )}
-                {result.certfp && (
-                  <DetailRow label="CertFP" mono>
+                {certfps.map((fp, idx) => (
+                  <DetailRow key={fp} label={idx === 0 ? 'CertFP' : `CertFP #${idx + 1}`} mono>
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="select-all">{result.certfp}</span>
+                      <span className="select-all">{fp}</span>
                       <CopyButton
-                        value={result.certfp}
+                        value={fp}
                         label="Copy CertFP"
-                        copied={copiedId === 'certfp'}
-                        onCopy={(v) => handleCopy('certfp', v)}
+                        copied={copiedId === `certfp-${idx}`}
+                        onCopy={(v) => handleCopy(`certfp-${idx}`, v)}
                       />
                     </div>
                   </DetailRow>
-                )}
+                ))}
                 {specialLines.length > 0 && (
                   <DetailRow label="Server Notes">
                     <ul className="list-none p-0 m-0 space-y-0.5 text-[var(--fg-muted)]">
                       {specialLines.map((line, i) => (
                         <li key={i}>{line}</li>
+                      ))}
+                    </ul>
+                  </DetailRow>
+                )}
+                {otherLines.length > 0 && (
+                  <DetailRow label="Additional Info">
+                    <ul className="list-none p-0 m-0 space-y-0.5 text-[var(--fg-muted)]">
+                      {otherLines.map((line, i) => (
+                        <li key={i}>
+                          <LinkedText text={line} networkId={networkId} />
+                        </li>
                       ))}
                     </ul>
                   </DetailRow>
@@ -1050,6 +1115,12 @@ export const WhoisModal: React.FC = () => {
 
           {networkId != null && resolvedNick && (
             <NoteSection networkId={networkId} nick={resolvedNick} />
+          )}
+
+          {networkId != null && resolvedNick && !isSelf && (
+            <SectionCard title="Private Metadata Overrides">
+              <NickMetadataEditor networkId={networkId} nick={resolvedNick} />
+            </SectionCard>
           )}
 
           {isOper && networkId != null && !isSelf && (

@@ -188,7 +188,12 @@ export const ThreadPanel: React.FC<ThreadPanelProps> = ({ onOpenUploadsModal }) 
             <div className="flex items-center justify-between gap-2 text-xs mb-1">
               <span
                 className="font-semibold"
-                style={{ color: resolveThemedNickColor(view.root.nick || '') || undefined }}
+                style={{
+                  color:
+                    resolveThemedNickColor(view.root.nick || '', false, {
+                      networkId: view.networkId,
+                    }) || undefined,
+                }}
               >
                 {view.root.nick}
               </span>
@@ -245,7 +250,12 @@ export const ThreadPanel: React.FC<ThreadPanelProps> = ({ onOpenUploadsModal }) 
                 <div className="flex items-baseline gap-2">
                   <span
                     className="font-semibold text-xs"
-                    style={{ color: resolveThemedNickColor(msg.nick || '') || undefined }}
+                    style={{
+                      color:
+                        resolveThemedNickColor(msg.nick || '', false, {
+                          networkId: view.networkId,
+                        }) || undefined,
+                    }}
                   >
                     {msg.nick}
                   </span>

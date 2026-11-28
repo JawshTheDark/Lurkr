@@ -15,6 +15,7 @@ import {
 import { useNickNotesStore } from '../stores/nickNotes';
 import { useIgnoresStore } from '../stores/ignores';
 import { useWhoisStore } from '../stores/whois';
+import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useRelayBotsStore } from '../stores/relayBots';
 import { useDccStore } from '../stores/dcc';
 import { useConfigStore } from '../stores/config';
@@ -48,6 +49,9 @@ export const MemberList: React.FC<MemberListProps> = ({ networkId, target }) => 
   const wsConnected = useSocketConnected();
   const prefixModes = useNetworksStore((s) => s.prefixFor(networkId));
   const netState = useNetworksStore((s) => s.states[networkId]);
+  const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
+  void nickMetaByKey;
+  void netState?.userMetadata;
   const isNetConnected = !netState || netState.state === 'connected';
 
   useEffect(() => {
@@ -569,6 +573,7 @@ export const MemberList: React.FC<MemberListProps> = ({ networkId, target }) => 
                     resolveThemedNickColor(
                       m.nick,
                       Boolean(ownNick && m.nick.toLowerCase() === ownNick.toLowerCase()),
+                      { networkId },
                     ) || undefined,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
