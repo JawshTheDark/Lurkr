@@ -112,6 +112,65 @@ interface LinkedTextProps {
   networkId?: number | null;
 }
 
+const CHANNEL_MENTION_RE = /#+[A-Za-z0-9_\-.+#/]*[A-Za-z0-9_\-+#/]/g;
+
+function pushPlainWithChannels(
+  slice: string,
+  keyPrefix: string,
+  networkId: number | null | undefined,
+  parts: React.ReactNode[],
+): void {
+  if (!slice) return;
+  if (networkId == null) {
+    parts.push(slice);
+    return;
+  }
+
+  let chLast = 0;
+  let cm: RegExpExecArray | null;
+  CHANNEL_MENTION_RE.lastIndex = 0;
+  while ((cm = CHANNEL_MENTION_RE.exec(slice)) !== null) {
+    const prevCh = cm.index > 0 ? slice[cm.index - 1] : '';
+    if (prevCh && /[A-Za-z0-9_&#]/.test(prevCh)) continue;
+
+    if (cm.index > chLast) {
+      parts.push(slice.slice(chLast, cm.index));
+    }
+    const ch = cm[0];
+    parts.push(
+      <a
+        key={`${keyPrefix}-ch-${cm.index}`}
+        role="link"
+        tabIndex={0}
+        data-channel={ch}
+        className="channel-mention-link"
+        title={`Join or switch to ${ch}`}
+        onClick={(e) => {
+          const sel = typeof window !== 'undefined' ? window.getSelection?.() : null;
+          if (sel && !sel.isCollapsed && sel.toString().length > 0) return;
+          e.preventDefault();
+          e.stopPropagation();
+          useBuffersStore.getState().joinOrToast(networkId, ch);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            e.stopPropagation();
+            useBuffersStore.getState().joinOrToast(networkId, ch);
+          }
+        }}
+      >
+        {ch}
+      </a>,
+    );
+    chLast = cm.index + ch.length;
+  }
+
+  if (chLast < slice.length) {
+    parts.push(slice.slice(chLast));
+  }
+}
+
 export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
   const _settingVals = useSettingsStore((s) => s.values);
   const _savedThemes = useThemesStore((s) => s.saved);
@@ -127,24 +186,25 @@ export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
     let m: RegExpExecArray | null;
     while ((m = tokenRe.exec(str)) !== null) {
       if (m.index > last) {
-        parts.push(str.slice(last, m.index));
+        pushPlainWithChannels(str.slice(last, m.index), `${keyPrefix}-${last}`, networkId, parts);
       }
       const tok = m[0];
       if (tok.startsWith('||') && tok.endsWith('||') && tok.length > 4) {
         parts.push(
           <SpoilerSpan key={`${keyPrefix}-sp-${m.index}`}>{tok.slice(2, -2)}</SpoilerSpan>,
         );
-      } else if (/^https?:\/\//i.test(tok)) {
+      } else if (/^(?:https?:\/\/|www\.)/i.test(tok)) {
+        const href = /^www\./i.test(tok) ? `https://${tok}` : tok;
         parts.push(
           <a
             key={`${keyPrefix}-url-${m.index}`}
-            href={tok}
+            href={href}
             target="_blank"
             rel="noopener noreferrer"
             onClick={(e) => {
               if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
               e.preventDefault();
-              openExternalUrl(tok);
+              openExternalUrl(href);
             }}
             style={{ color: 'var(--link)', textDecoration: 'underline', wordBreak: 'break-all' }}
           >
@@ -157,32 +217,7 @@ export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
       last = m.index + tok.length;
     }
     if (last < str.length) {
-      const tail = str.slice(last);
-      // Linkify #channel mentions if networkId is known
-      if (networkId != null) {
-        const chParts = tail.split(/(#[a-zA-Z0-9_\-.+#]+)/g);
-        chParts.forEach((p, idx) => {
-          if (/^#[a-zA-Z0-9_\-.+#]+$/.test(p)) {
-            parts.push(
-              <a
-                key={`${keyPrefix}-ch-${last}-${idx}`}
-                href={`#join-${p}`}
-                onClick={(e) => {
-                  e.preventDefault();
-                  useBuffersStore.getState().joinOrToast(networkId, p);
-                }}
-                style={{ color: 'var(--link)', cursor: 'pointer' }}
-              >
-                {p}
-              </a>,
-            );
-          } else if (p) {
-            parts.push(p);
-          }
-        });
-      } else {
-        parts.push(tail);
-      }
+      pushPlainWithChannels(str.slice(last), `${keyPrefix}-${last}`, networkId, parts);
     }
     return parts;
   };

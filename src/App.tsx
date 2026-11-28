@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useEffect, useState } from 'react';
-import { HashRouter, Navigate, Route, Routes, useNavigate } from 'react-router-dom';
+import { Route, Routes, HashRouter, Navigate, useNavigate } from 'react-router-dom';
 import { Loader2 } from 'lucide-react';
 import { initDesktopServerUrl, onAuthFailure, getServerUrl } from './api';
 import { registerAllSessionResets } from './stores/registerResets';
@@ -18,6 +18,7 @@ import { AboutModal } from './components/AboutModal';
 import { IrcCommandsModal } from './components/IrcCommandsModal';
 import { IrcCommandPromptModal } from './components/IrcCommandPromptModal';
 import { KeyboardHelpModal } from './components/KeyboardHelpModal';
+import { FallbackCopyMenu } from './components/FallbackCopyMenu';
 import { useDesktopUiStore } from './stores/desktopUi';
 import { useDesktopMenuBridge } from './hooks/useDesktopMenuBridge';
 import { ChatView } from './views/ChatView';
@@ -200,6 +201,7 @@ export const App: React.FC = () => {
     <HashRouter>
       <AppErrorBoundary>
         <AppRoutes />
+        <FallbackCopyMenu />
       </AppErrorBoundary>
     </HashRouter>
   );

@@ -199,7 +199,7 @@ export const ThreadPanel: React.FC<ThreadPanelProps> = ({ onOpenUploadsModal }) 
               )}
             </div>
             <div className="text-sm text-[var(--text-primary)] break-words">
-              <LinkedText text={view.root.text || ''} />
+              <LinkedText text={view.root.text || ''} networkId={view.networkId} />
             </div>
             <MessageAttachments text={view.root.text || ''} />
           </div>

@@ -31,6 +31,8 @@ import { useDesktopUiStore } from '../stores/desktopUi';
 import { useScrollStateStore } from '../stores/scrollState';
 import { socketSend } from '../services/socketBus';
 import { formatTimestamp, formatDate } from '../utils/timestamp';
+import { copyTextToClipboard } from '../utils/clipboard';
+import { openExternalUrl } from '../lib/externalUrl';
 import { resolveThemedNickColor } from '../lib/nickTheme';
 import { buildIgnoreSubmenuItem } from '../lib/ignoreMenu';
 import { jumpToMessage } from '../lib/jumpToMessage';
@@ -92,6 +94,52 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     relayBot?: string;
     isSelf: boolean;
   }>({ open: false, x: 0, y: 0, nick: '', isSelf: false });
+  const [msgCtx, setMsgCtx] = useState<{
+    open: boolean;
+    x: number;
+    y: number;
+    selectedText: string;
+    linkUrl: string | null;
+    channelTarget: string | null;
+    msg?: BufferMessage;
+    text?: string;
+    displayNick?: string;
+    displaySelf?: boolean;
+    relayBot?: string;
+    isSystemEvent?: boolean;
+    isRedacted?: boolean;
+    isBookmarked?: boolean;
+    canReplyRow?: boolean;
+    canReactRow?: boolean;
+    canDeleteRow?: boolean;
+    hasThread?: boolean;
+  }>({ open: false, x: 0, y: 0, selectedText: '', linkUrl: null, channelTarget: null });
+
+  const openChannelMenu = (
+    e: React.MouseEvent,
+    row?: Omit<typeof msgCtx, 'open' | 'x' | 'y' | 'selectedText' | 'linkUrl' | 'channelTarget'>,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setNickCtx((c) => (c.open ? { ...c, open: false } : c));
+    const selectedText =
+      (typeof window !== 'undefined' ? window.getSelection?.()?.toString() : '') || '';
+    const el = e.target as HTMLElement | null;
+    const linkEl = el?.closest('a[href]') as HTMLAnchorElement | null;
+    const rawHref = linkEl?.getAttribute('href') || '';
+    const linkUrl = /^https?:\/\//i.test(rawHref) ? rawHref : null;
+    const chanEl = el?.closest('[data-channel]') as HTMLElement | null;
+    const channelTarget = chanEl?.getAttribute('data-channel') || null;
+    setMsgCtx({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      selectedText,
+      linkUrl,
+      channelTarget,
+      ...row,
+    });
+  };
 
   const settings = useSettingsStore.getState();
   const rawLayout = String(settings.effective('look.message.layout') || 'compact');
@@ -634,6 +682,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
       <div
         ref={scrollRef}
         onScroll={handleScroll}
+        onContextMenu={(e) => openChannelMenu(e)}
         className="message-list"
         style={{
           flex: 1,
@@ -709,6 +758,26 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           const isHighlight = !!(m as any).matched && !nohilightIds.has(m);
           const isAlt = idx % 2 === 1;
           const isJumpGlow = glowTarget != null && m.id != null && Number(m.id) === glowTarget.messageId;
+          const isVirtualTarget = buffer.target.startsWith(':');
+          const keptNotice = Boolean((m as any).sentTo && (m as any).self && m.type === 'notice');
+          const canReplyRow = !isSystemEvent && !redaction && m.id != null && sup.reply && buffer.networkId != null && !isVirtualTarget;
+          const canReactRow = !isSystemEvent && !redaction && m.id != null && sup.react && !isVirtualTarget;
+          const canDeleteRow =
+            !isSystemEvent &&
+            !redaction &&
+            m.id != null &&
+            sup.redact &&
+            (m as any).self &&
+            buffer.networkId != null &&
+            (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
+            (!isVirtualTarget || keptNotice);
+          const hasThread =
+            !isSystemEvent &&
+            !redaction &&
+            threadsEnabled &&
+            !isVirtualTarget &&
+            buffer.id != null &&
+            Boolean((m as any).msgid);
 
           return (
             <React.Fragment key={m.id ?? `local-${idx}`}>
@@ -752,6 +821,22 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
               <div
                 data-msg-id={m.id != null ? String(m.id) : undefined}
                 className={`msg-row ${isAlt ? 'msg-alt' : ''} ${isHighlight ? 'msg-highlight' : ''} ${isJumpGlow ? 'msg-jump-glow' : ''}`}
+                onContextMenu={(e) =>
+                  openChannelMenu(e, {
+                    msg: m,
+                    text,
+                    displayNick,
+                    displaySelf,
+                    relayBot,
+                    isSystemEvent,
+                    isRedacted: Boolean(redaction),
+                    isBookmarked,
+                    canReplyRow,
+                    canReactRow,
+                    canDeleteRow,
+                    hasThread,
+                  })
+                }
                 style={{
                   position: 'relative',
                   padding: isCompactLayout ? '2px 6px' : '6px 8px',
@@ -854,6 +939,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                           title={relayBot ? `Relayed via ${relayBot}` : displayNick}
                           onClick={(e) => {
                             e.stopPropagation();
+                            setMsgCtx((c) => (c.open ? { ...c, open: false } : c));
                             setNickCtx({
                               open: true,
                               x: e.clientX,
@@ -866,6 +952,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                           onContextMenu={(e) => {
                             e.preventDefault();
                             e.stopPropagation();
+                            setMsgCtx((c) => (c.open ? { ...c, open: false } : c));
                             setNickCtx({
                               open: true,
                               x: e.clientX,
@@ -978,18 +1065,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                   </div>
                 </div>
 
-                {!isSystemEvent && !redaction && m.id != null && (() => {
-                  const isVirtualTarget = buffer.target.startsWith(':');
-                  const keptNotice = Boolean((m as any).sentTo && (m as any).self && m.type === 'notice');
-                  const canReplyRow = sup.reply && buffer.networkId != null && !isVirtualTarget;
-                  const canReactRow = sup.react && !isVirtualTarget;
-                  const canDeleteRow =
-                    sup.redact &&
-                    (m as any).self &&
-                    buffer.networkId != null &&
-                    (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
-                    (!isVirtualTarget || keptNotice);
-                  return (
+                {!isSystemEvent && !redaction && m.id != null && (
                   <div
                     className="msg-hover-actions"
                     style={{
@@ -1034,7 +1110,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                         <SmilePlus size={13} />
                       </button>
                     )}
-                    {threadsEnabled && !isVirtualTarget && buffer.id != null && (m as any).msgid && (
+                    {hasThread && (
                       <button
                         type="button"
                         title="Open thread"
@@ -1060,7 +1136,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                       type="button"
                       title="Copy text"
                       className="icon-btn"
-                      onClick={() => void navigator.clipboard.writeText(text)}
+                      onClick={() => void copyTextToClipboard(text)}
                     >
                       <Copy size={13} />
                     </button>
@@ -1083,8 +1159,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                       </button>
                     )}
                   </div>
-                  );
-                })()}
+                )}
               </div>
             </React.Fragment>
           );
@@ -1194,6 +1269,165 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
               );
             }
           }
+          return items;
+        })()}
+      />
+
+      <ContextMenu
+        open={msgCtx.open}
+        x={msgCtx.x}
+        y={msgCtx.y}
+        onClose={() => setMsgCtx((c) => ({ ...c, open: false }))}
+        items={(() => {
+          if (!msgCtx.open) return [];
+          const items: ContextMenuItem[] = [];
+          const nid = buffer.networkId;
+
+          if (msgCtx.selectedText.trim()) {
+            items.push({
+              label: 'Copy Selected Text',
+              onClick: () => void copyTextToClipboard(msgCtx.selectedText),
+            });
+          }
+
+          if (msgCtx.linkUrl) {
+            items.push(
+              {
+                label: 'Open Link',
+                onClick: () => openExternalUrl(msgCtx.linkUrl!),
+              },
+              {
+                label: 'Copy Link',
+                onClick: () => void copyTextToClipboard(msgCtx.linkUrl!),
+              },
+            );
+          }
+
+          if (msgCtx.channelTarget && nid != null) {
+            const chan = msgCtx.channelTarget;
+            const existingBuf = useBuffersStore.getState().findByTarget(nid, chan);
+            items.push(
+              {
+                label: existingBuf?.joined ? `Open ${chan}` : `Join ${chan}`,
+                onClick: () => useBuffersStore.getState().joinOrToast(nid, chan),
+              },
+              {
+                label: `Copy ${chan}`,
+                onClick: () => void copyTextToClipboard(chan),
+              },
+            );
+          }
+
+          if (msgCtx.text) {
+            if (items.length > 0) items.push({ divider: true });
+            items.push({
+              label: 'Copy Message',
+              onClick: () => void copyTextToClipboard(msgCtx.text!),
+            });
+            if (msgCtx.displayNick) {
+              const formatted =
+                msgCtx.msg?.type === 'action'
+                  ? `* ${msgCtx.displayNick} ${msgCtx.text}`
+                  : `<${msgCtx.displayNick}> ${msgCtx.text}`;
+              items.push({
+                label: 'Copy Line',
+                onClick: () => void copyTextToClipboard(formatted),
+              });
+            }
+          }
+
+          if (!msgCtx.isSystemEvent && !msgCtx.isRedacted && msgCtx.msg) {
+            items.push({ divider: true });
+            if (msgCtx.canReplyRow && msgCtx.msg.id != null) {
+              items.push({
+                label: 'Reply',
+                onClick: () =>
+                  useRepliesStore.getState().start(bufKeyStr, {
+                    messageId: Number(msgCtx.msg!.id),
+                    nick: msgCtx.displayNick || '',
+                    type: msgCtx.msg!.type,
+                    text: replyExcerpt(msgCtx.text || ''),
+                    self: Boolean(msgCtx.displaySelf),
+                  }),
+              });
+            }
+            if (msgCtx.text) {
+              items.push({
+                label: 'Quote in Composer',
+                onClick: () =>
+                  useDesktopUiStore
+                    .getState()
+                    .insertIntoComposer(
+                      `> ${msgCtx.displayNick ? `<${msgCtx.displayNick}> ` : ''}${msgCtx.text}\n`,
+                    ),
+              });
+            }
+            if (msgCtx.canReactRow) {
+              items.push({
+                label: 'Add Reaction…',
+                onClick: () => onOpenReactionPicker(msgCtx.msg!),
+              });
+            }
+            if (msgCtx.hasThread && buffer.id != null && (msgCtx.msg as any).msgid) {
+              items.push({
+                label: 'Open Thread',
+                onClick: () => {
+                  useThreadsStore.getState().setWantComposer(true);
+                  useThreadsStore.getState().open(buffer.id!, (msgCtx.msg as any).msgid);
+                },
+              });
+            }
+            if (msgCtx.msg.id != null) {
+              items.push({
+                label: msgCtx.isBookmarked ? 'Remove Bookmark' : 'Bookmark Message',
+                onClick: () => void useBookmarksStore.getState().toggle(Number(msgCtx.msg!.id)),
+              });
+            }
+            if (msgCtx.canDeleteRow && msgCtx.msg.id != null && nid != null) {
+              items.push({
+                label: 'Delete Message',
+                danger: true,
+                onClick: () =>
+                  socketSend({
+                    type: 'redact',
+                    networkId: nid,
+                    target: (msgCtx.msg as any).sentTo?.target || buffer.target,
+                    messageId: Number(msgCtx.msg!.id),
+                  }),
+              });
+            }
+          }
+
+          if (msgCtx.displayNick && nid != null && !msgCtx.isSystemEvent && !msgCtx.relayBot) {
+            items.push({ divider: true });
+            if (!msgCtx.displaySelf) {
+              items.push({
+                label: `Open DM with ${msgCtx.displayNick}`,
+                onClick: () => useBuffersStore.getState().openDm(nid, msgCtx.displayNick!),
+              });
+            }
+            items.push({
+              label: `Whois ${msgCtx.displayNick}…`,
+              onClick: () => useWhoisStore.getState().request(nid, msgCtx.displayNick!),
+            });
+            if (!msgCtx.displaySelf) {
+              items.push(buildIgnoreSubmenuItem(nid, msgCtx.displayNick));
+            }
+          }
+
+          if (items.length > 0) items.push({ divider: true });
+          items.push({
+            label: 'Select All',
+            onClick: () => {
+              if (!scrollRef.current || typeof window === 'undefined') return;
+              const range = document.createRange();
+              range.selectNodeContents(scrollRef.current);
+              const sel = window.getSelection();
+              sel?.removeAllRanges();
+              sel?.addRange(range);
+            },
+          });
+
           return items;
         })()}
       />

@@ -309,6 +309,20 @@ a {
   text-decoration-color: var(--link);
 }
 
+a.channel-mention-link {
+  color: var(--link);
+  cursor: pointer;
+  user-select: text;
+  text-decoration: underline;
+  text-decoration-color: color-mix(in srgb, var(--link) 40%, transparent);
+  text-underline-offset: 2px;
+}
+
+a.channel-mention-link:hover,
+a.channel-mention-link:focus-visible {
+  text-decoration-color: var(--link);
+}
+
 /* A quoted line in a message — `> <alice> what she said`, the Quote action's
    line (#1119) or one typed by hand — drawn as a block quote: a bar where the
    `> ` was, and the text faded the way the reply quote above a message is
