@@ -248,6 +248,32 @@ let mainWindow: BrowserWindow | null = null;
 let desktopConfig: DesktopConfig = loadConfig();
 let currentMenuState: DesktopMenuState = DEFAULT_MENU_STATE;
 let pendingMenuAction: { action: string; arg?: string } | null = null;
+let isShuttingDown = false;
+let shutdownDispose: (() => void) | null = null;
+
+function beginFastShutdown(exitNow: boolean): void {
+  if (!isShuttingDown) {
+    isShuttingDown = true;
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!win.isDestroyed()) saveWindowState(win);
+    }
+    try {
+      shutdownDispose?.();
+    } catch {
+      // ignore cleanup errors during teardown
+    }
+  }
+  if (exitNow) {
+    for (const win of BrowserWindow.getAllWindows()) {
+      try {
+        if (!win.isDestroyed()) win.destroy();
+      } catch {
+        // ignore window destroy errors
+      }
+    }
+    app.exit(0);
+  }
+}
 
 function dispatchMenuAction(action: string, arg?: string): void {
   if (!mainWindow || mainWindow.isDestroyed()) {
@@ -348,6 +374,10 @@ function setupNetworkBridge(): void {
   const originalOrigins = new Map<number, string>();
 
   ses.webRequest.onBeforeSendHeaders((details, callback) => {
+    if (isShuttingDown) {
+      callback({ cancel: true });
+      return;
+    }
     void (async () => {
       const headers = { ...details.requestHeaders };
       const embedRef = matchesEmbedOrigin(details.url);
@@ -363,7 +393,7 @@ function setupNetworkBridge(): void {
           headers['Origin'] = new URL(embedRef).origin;
         }
       }
-      if (matchesConfiguredServer(details.url)) {
+      if (!isShuttingDown && matchesConfiguredServer(details.url)) {
         const reqOrigin = headers['Origin'] || headers['origin'];
         if (reqOrigin) {
           originalOrigins.set(details.id, reqOrigin);
@@ -390,6 +420,11 @@ function setupNetworkBridge(): void {
           }
         }
       }
+      if (isShuttingDown) {
+        originalOrigins.delete(details.id);
+        callback({ cancel: true });
+        return;
+      }
       callback({ requestHeaders: headers });
     })();
   });
@@ -398,7 +433,7 @@ function setupNetworkBridge(): void {
     const reqOrigin = originalOrigins.get(details.id);
     originalOrigins.delete(details.id);
 
-    if (!matchesConfiguredServer(details.url)) {
+    if (isShuttingDown || !matchesConfiguredServer(details.url)) {
       callback({ responseHeaders: details.responseHeaders });
       return;
     }
@@ -477,7 +512,22 @@ function createWindow(): void {
   mainWindow.on('always-on-top-changed', rebuildApplicationMenu);
 
   mainWindow.on('close', () => {
-    if (mainWindow) saveWindowState(mainWindow);
+    if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(mainWindow);
+  });
+
+  // On Windows shutdown/restart/logoff, persist bounds at query-session-end and
+  // exit immediately on session-end so Chromium child teardown doesn't block
+  // restart or hit a 0x80000003 STATUS_BREAKPOINT dialog.
+  mainWindow.on('query-session-end', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(mainWindow);
+  });
+
+  mainWindow.on('session-end', () => {
+    beginFastShutdown(true);
+  });
+
+  mainWindow.webContents.on('render-process-gone', () => {
+    if (isShuttingDown) app.exit(0);
   });
 
   mainWindow.on('closed', () => {
@@ -787,8 +837,20 @@ app.whenReady().then(() => {
   );
   ipcMain.handle('lurker:updater-open-release', () => updater.openReleasePage());
 
+  shutdownDispose = () => {
+    previewCache.disposeSync();
+  };
+
+  app.on('before-quit', () => {
+    beginFastShutdown(false);
+  });
+
   app.on('will-quit', () => {
-    void previewCache.dispose();
+    beginFastShutdown(false);
+  });
+
+  app.on('child-process-gone', () => {
+    if (isShuttingDown) app.exit(0);
   });
 
   rebuildApplicationMenu();

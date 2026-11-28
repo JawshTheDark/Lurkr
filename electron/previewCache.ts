@@ -572,6 +572,24 @@ export class EncryptedPreviewCache {
     }
   }
 
+  /** Synchronously purge ephemeral entries during OS session teardown. */
+  disposeSync(): void {
+    if (this.persistentKey) return;
+    this.index = {};
+    try {
+      for (const f of fs.readdirSync(this.entriesDir)) {
+        fs.rmSync(path.join(this.entriesDir, f), { force: true });
+      }
+    } catch {
+      // ignore missing entries directory during shutdown
+    }
+    try {
+      fs.rmSync(this.indexPath, { force: true });
+    } catch {
+      // ignore index cleanup errors during shutdown
+    }
+  }
+
   async stats(): Promise<EncryptedCacheStats> {
     await this.ensureInit();
     let imageCount = 0;

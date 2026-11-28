@@ -274,6 +274,14 @@ describe('EncryptedPreviewCache (main-process AES-256-GCM storage)', () => {
     await cache.dispose();
     expect(fs.readdirSync(path.join(cacheDir, 'entries'))).toEqual([]);
     expect(fs.existsSync(path.join(cacheDir, 'index.enc'))).toBe(false);
+
+    // Also verify synchronous shutdown purge (used on Windows WM_ENDSESSION teardown)
+    const synced = await cache.getOrFetchImage('https://cdn.example.com/good2.png');
+    expect(synced.ok).toBe(true);
+    expect(fs.readdirSync(path.join(cacheDir, 'entries')).length).toBeGreaterThan(0);
+    cache.disposeSync();
+    expect(fs.readdirSync(path.join(cacheDir, 'entries'))).toEqual([]);
+    expect(fs.existsSync(path.join(cacheDir, 'index.enc'))).toBe(false);
   });
 });
 
