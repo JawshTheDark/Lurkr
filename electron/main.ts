@@ -32,6 +32,7 @@ import {
 import {
   filterSpellcheckLanguages,
   formatTrayTooltip,
+  nextStateOnSessionEnd,
   shouldHideToTrayOnClose,
 } from './desktopHelpers.js';
 import { transcodeWebmFile, type TranscodeWebmRequest } from './transcode.js';
@@ -299,28 +300,21 @@ function destroyTray(): void {
   tray = null;
 }
 
-function beginFastShutdown(exitNow: boolean): void {
-  if (!isShuttingDown) {
-    isShuttingDown = true;
-    destroyTray();
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!win.isDestroyed()) saveWindowState(win);
-    }
-    try {
-      shutdownDispose?.();
-    } catch {
-      // ignore cleanup errors during teardown
-    }
+function beginFastShutdown(): void {
+  const next = nextStateOnSessionEnd({ isQuitting, isShuttingDown });
+  const firstEntry = !isShuttingDown;
+  isQuitting = next.isQuitting;
+  isShuttingDown = next.isShuttingDown;
+  if (!firstEntry) return;
+
+  destroyTray();
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed()) saveWindowState(win);
   }
-  if (exitNow) {
-    for (const win of BrowserWindow.getAllWindows()) {
-      try {
-        if (!win.isDestroyed()) win.destroy();
-      } catch {
-        // ignore window destroy errors
-      }
-    }
-    app.exit(0);
+  try {
+    shutdownDispose?.();
+  } catch {
+    // ignore cleanup errors during teardown
   }
 }
 
@@ -801,18 +795,14 @@ function createWindow(): void {
   });
 
   // On Windows shutdown/restart/logoff, persist bounds at query-session-end and
-  // exit immediately on session-end so Chromium child teardown doesn't block
-  // restart or hit a 0x80000003 STATUS_BREAKPOINT dialog.
+  // perform synchronous cleanup only on session-end without calling win.destroy(),
+  // app.quit(), or inline app.exit(0) inside WM_ENDSESSION so Electron terminates cleanly.
   mainWindow.on('query-session-end', () => {
     if (mainWindow && !mainWindow.isDestroyed()) saveWindowState(mainWindow);
   });
 
   mainWindow.on('session-end', () => {
-    beginFastShutdown(true);
-  });
-
-  mainWindow.webContents.on('render-process-gone', () => {
-    if (isShuttingDown) app.exit(0);
+    beginFastShutdown();
   });
 
   mainWindow.on('closed', () => {
@@ -1230,17 +1220,11 @@ app.whenReady().then(() => {
   };
 
   app.on('before-quit', () => {
-    isQuitting = true;
-    beginFastShutdown(false);
+    beginFastShutdown();
   });
 
   app.on('will-quit', () => {
-    isQuitting = true;
-    beginFastShutdown(false);
-  });
-
-  app.on('child-process-gone', () => {
-    if (isShuttingDown) app.exit(0);
+    beginFastShutdown();
   });
 
   rebuildApplicationMenu();
@@ -1274,5 +1258,10 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
-  if (process.platform !== 'darwin' && (!desktopConfig.closeToTray || !tray)) app.quit();
+  if (
+    process.platform !== 'darwin' &&
+    (!desktopConfig.closeToTray || !tray || isQuitting || isShuttingDown)
+  ) {
+    app.quit();
+  }
 });

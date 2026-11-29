@@ -375,18 +375,37 @@ export const MIRC_PALETTE_FALLBACK: readonly string[] = [
   '#d2d2d2', // 15 light gray — mIRC's own light grey
 ];
 
+/** Canonical extended 83-color mIRC palette (codes 16–98 per modern.ircdocs.horse). */
+export const MIRC_EXTENDED_COLORS: readonly string[] = [
+  '#470000', '#472100', '#474700', '#324700', '#004700', '#00472c',
+  '#004747', '#002747', '#000047', '#2e0047', '#470047', '#47002a',
+  '#740000', '#743a00', '#747400', '#517400', '#007400', '#007449',
+  '#007474', '#004074', '#000074', '#4b0074', '#740074', '#740045',
+  '#b50000', '#b56300', '#b5b500', '#7db500', '#00b500', '#00b571',
+  '#00b5b5', '#0063b5', '#0000b5', '#7500b5', '#b500b5', '#b5006b',
+  '#ff0000', '#ff8c00', '#ffff00', '#b2ff00', '#00ff00', '#00ffa0',
+  '#00ffff', '#008cff', '#0000ff', '#a500ff', '#ff00ff', '#ff0098',
+  '#ff5959', '#ffb459', '#ffff71', '#cfff60', '#6fff6f', '#65ffc9',
+  '#6dffff', '#59b4ff', '#5959ff', '#c459ff', '#ff66ff', '#ff59bc',
+  '#ff9c9c', '#ffd39c', '#ffff9c', '#e2ff9c', '#9cff9c', '#9cffdb',
+  '#9cffff', '#9cd3ff', '#9c9cff', '#dc9cff', '#ff9cff', '#ff94d3',
+  '#000000', '#131313', '#282828', '#363636', '#4d4d4d', '#656565',
+  '#818181', '#9f9f9f', '#bcbcbc', '#e2e2e2', '#ffffff',
+];
+
 // Look up a mIRC colour slot in a caller-supplied palette, falling back to
-// MIRC_PALETTE_FALLBACK when the palette is missing the entry or empty. Out-
-// of-range indices (16-98) return null so the renderer can drop them without
-// leaking digits into the output.
+// MIRC_PALETTE_FALLBACK (0–15) and MIRC_EXTENDED_COLORS (16–98). Code 99
+// (default/transparent) and negative/out-of-range indices return null so the
+// renderer clears the channel cleanly without leaking digits.
 export function mircColor(
   index: number,
   palette: readonly string[] | null | undefined,
 ): string | null {
-  if (index < 0 || index > 15) return null;
+  if (index < 0 || index > 98) return null;
   const supplied = palette?.[index];
   if (supplied) return supplied;
-  return MIRC_PALETTE_FALLBACK[index] ?? null;
+  if (index <= 15) return MIRC_PALETTE_FALLBACK[index] ?? null;
+  return MIRC_EXTENDED_COLORS[index - 16] ?? null;
 }
 
 // A colour a formatting code named: a mIRC slot from \x03, or a '#rrggbb' from
@@ -405,16 +424,13 @@ export function ircColor(
 // colour, which is the IRC spoiler convention (and how ASCII art fills a
 // block). The renderer draws it as a click-to-reveal box, and link previews
 // skip its URLs, so both ask here.
-// ⚠ The colour has to be one we can paint. The palette has sixteen slots, so
-// anything above resolves to null (see mircColor) and paints no box —
-// `\x0399,99text\x03` satisfied fg === bg while drawing nothing, so text
-// rendered in the clear became a neutral grey spoiler nobody could usefully
-// reveal. 99 is mIRC's "default", a common way to write a run, and it is also
-// what applySpoilerMarkup emits to close a spoiler before a digit: without this
-// check that close would turn the whole rest of the line into a spoiler box.
+// ⚠ The colour has to be one we can paint (0–98 or #rrggbb). 99 is mIRC's
+// "default", a common way to write a run and what applySpoilerMarkup emits to
+// close a spoiler before a digit: without this check that close would turn the
+// whole rest of the line into a spoiler box.
 export function hidesText(fg: IrcColor | null, bg: IrcColor | null): boolean {
   if (fg == null || fg !== bg) return false;
-  return typeof fg === 'string' || fg <= 15;
+  return typeof fg === 'string' || (fg >= 0 && fg <= 98);
 }
 
 export interface IrcRun {
@@ -423,6 +439,7 @@ export interface IrcRun {
   italic: boolean;
   underline: boolean;
   strike: boolean;
+  mono: boolean;
   // \x16: the renderer swaps fg and bg (#558). Kept as a flag rather than
   // applied here, because an unset side swaps with the theme's own colour,
   // which only the renderer knows.
@@ -435,8 +452,7 @@ export interface IrcRun {
 // with the formatting attrs in effect when that text was emitted. Codes:
 //   \x02 bold, \x1D italic, \x1F underline, \x1E strike  — toggles
 //   \x16 reverse                                         — toggle
-//   \x11 monospace                                       — consumed (no-op,
-//                                                          we're already mono)
+//   \x11 monospace                                       — toggle
 //   \x0F                                                 — reset all
 //   \x03[FG[,BG]] mIRC colour                            — FG and BG kept
 //   \x04[hex6[,hex6]] truecolour                         — FG and BG kept
@@ -446,13 +462,14 @@ export function parseIrcFormatting(text: string): IrcRun[] {
     italic = false,
     underline = false,
     strike = false,
+    mono = false,
     reverse = false;
   let fg: IrcColor | null = null;
   let bg: IrcColor | null = null;
   let buf = '';
   const flush = (): void => {
     if (!buf) return;
-    runs.push({ text: buf, bold, italic, underline, strike, reverse, fg, bg });
+    runs.push({ text: buf, bold, italic, underline, strike, mono, reverse, fg, bg });
     buf = '';
   };
   let i = 0;
@@ -490,12 +507,13 @@ export function parseIrcFormatting(text: string): IrcRun[] {
     }
     if (code === 0x11) {
       flush();
+      mono = !mono;
       i++;
       continue;
     }
     if (code === 0x0f) {
       flush();
-      bold = italic = underline = strike = reverse = false;
+      bold = italic = underline = strike = mono = reverse = false;
       fg = null;
       bg = null;
       i++;
@@ -573,6 +591,7 @@ export interface RenderSegment {
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;
+  mono?: boolean;
   reverse?: boolean;
   fg?: IrcColor | null;
   bg?: IrcColor | null;
@@ -730,6 +749,7 @@ export function splitTextByTokens(
     if (run.italic) fmt.italic = true;
     if (run.underline) fmt.underline = true;
     if (run.strike) fmt.strike = true;
+    if (run.mono) fmt.mono = true;
     // A run whose foreground and background are the same colour is invisible
     // text — the IRC spoiler convention (see hidesText). Emit it as one opaque
     // segment and skip URL / nick splitting: a linked URL or a coloured nick
@@ -763,6 +783,7 @@ export function formattingSegments(text: string): RenderSegment[] {
     if (run.italic) seg.italic = true;
     if (run.underline) seg.underline = true;
     if (run.strike) seg.strike = true;
+    if (run.mono) seg.mono = true;
     if (run.reverse) seg.reverse = true;
     if (run.fg != null) seg.fg = run.fg;
     if (run.bg != null) seg.bg = run.bg;

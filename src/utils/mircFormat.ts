@@ -30,7 +30,7 @@ export const MIRC_COLOR_NAMES: readonly string[] = [
   'Light Gray',
 ];
 
-const CONTROL_REGEX = /[\x02\x03\x04\x0f\x16\x1d\x1e\x1f]/;
+const CONTROL_REGEX = /[\x02\x03\x04\x0f\x11\x16\x1d\x1e\x1f]/;
 
 export function hasIrcFormatting(text: string): boolean {
   return CONTROL_REGEX.test(text);

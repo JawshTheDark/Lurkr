@@ -8,6 +8,7 @@ import { useSettingsStore } from '../stores/settings';
 import { useThemesStore } from '../stores/themes';
 import { getMircPalette } from '../lib/nickTheme';
 import { openExternalUrl } from '../lib/externalUrl';
+import { hidesText, ircColor, parseIrcFormatting } from '../utils/nickColor';
 
 interface Segment {
   text: string;
@@ -22,79 +23,47 @@ interface Segment {
   spoiler?: boolean;
 }
 
+/**
+ * Convert IRC formatting runs (mIRC 0–98 palette, 99 reset, hex truecolour \x04,
+ * and toggle codes) into renderable styled segments using the active theme palette.
+ */
 function parseIrcSegments(input: string, mircPalette: readonly string[]): Segment[] {
+  const runs = parseIrcFormatting(input);
   const out: Segment[] = [];
-  let bold = false;
-  let italic = false;
-  let underline = false;
-  let strike = false;
-  let reverse = false;
-  let mono = false;
-  let fg: string | undefined;
-  let bg: string | undefined;
-  let buf = '';
-
-  const flush = () => {
-    if (!buf) return;
-    out.push({ text: buf, bold, italic, underline, strike, reverse, mono, fg, bg });
-    buf = '';
-  };
-
-  for (let i = 0; i < input.length; i++) {
-    const code = input.charCodeAt(i);
-    if (code === 0x02) {
-      flush();
-      bold = !bold;
-    } else if (code === 0x1d) {
-      flush();
-      italic = !italic;
-    } else if (code === 0x1f) {
-      flush();
-      underline = !underline;
-    } else if (code === 0x1e) {
-      flush();
-      strike = !strike;
-    } else if (code === 0x16) {
-      flush();
-      reverse = !reverse;
-    } else if (code === 0x11) {
-      flush();
-      mono = !mono;
-    } else if (code === 0x0f) {
-      flush();
-      bold = italic = underline = strike = reverse = mono = false;
-      fg = bg = undefined;
-    } else if (code === 0x03) {
-      flush();
-      const rest = input.slice(i + 1);
-      const m = rest.match(/^(\d{1,2})(?:,(\d{1,2}))?/);
-      if (m) {
-        const fgIdx = Number(m[1]);
-        fg = fgIdx >= 0 && fgIdx <= 15 ? mircPalette[fgIdx] : undefined;
-        if (m[2] !== undefined) {
-          const bgIdx = Number(m[2]);
-          bg = bgIdx >= 0 && bgIdx <= 15 ? mircPalette[bgIdx] : undefined;
-        }
-        i += m[0].length;
-      } else {
-        fg = bg = undefined;
-      }
-    } else {
-      buf += input[i];
-    }
+  for (const run of runs) {
+    if (!run.text) continue;
+    const fg = run.fg != null ? (ircColor(run.fg, mircPalette) ?? undefined) : undefined;
+    const bg = run.bg != null ? (ircColor(run.bg, mircPalette) ?? undefined) : undefined;
+    out.push({
+      text: run.text,
+      bold: run.bold || undefined,
+      italic: run.italic || undefined,
+      underline: run.underline || undefined,
+      strike: run.strike || undefined,
+      reverse: run.reverse || undefined,
+      mono: run.mono || undefined,
+      fg,
+      bg,
+      spoiler: hidesText(run.fg, run.bg) || undefined,
+    });
   }
-  flush();
   return out;
 }
 
-const SpoilerSpan: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+const SpoilerSpan: React.FC<{ children: React.ReactNode; spoilerColor?: string }> = ({
+  children,
+  spoilerColor,
+}) => {
   const [revealed, setRevealed] = useState(false);
   return (
     <span
-      onClick={() => setRevealed((r) => !r)}
+      onClick={(e) => {
+        e.stopPropagation();
+        setRevealed((r) => !r);
+      }}
       title={revealed ? undefined : 'Click to reveal spoiler'}
       style={{
-        background: revealed ? 'var(--alt-bg)' : 'var(--fg)',
+        background: revealed ? 'var(--alt-bg)' : spoilerColor || 'var(--fg)',
         color: revealed ? 'inherit' : 'transparent',
         borderRadius: '3px',
         padding: '0 3px',
@@ -110,6 +79,8 @@ const SpoilerSpan: React.FC<{ children: React.ReactNode }> = ({ children }) => {
 interface LinkedTextProps {
   text: string;
   networkId?: number | null;
+  /** Render IRC formatting without nested clickable links/buttons (safe inside buttons). */
+  disableLinks?: boolean;
 }
 
 const CHANNEL_MENTION_RE = /#+[A-Za-z0-9_\-.+#/]*[A-Za-z0-9_\-+#/]/g;
@@ -171,7 +142,11 @@ function pushPlainWithChannels(
   }
 }
 
-export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
+export const LinkedText: React.FC<LinkedTextProps> = ({
+  text,
+  networkId,
+  disableLinks = false,
+}) => {
   const _settingVals = useSettingsStore((s) => s.values);
   const _savedThemes = useThemesStore((s) => s.saved);
   void _settingVals;
@@ -180,6 +155,7 @@ export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
   const segments = parseIrcSegments(text, getMircPalette());
 
   const renderRichText = (str: string, keyPrefix: string) => {
+    if (disableLinks) return str;
     const parts: React.ReactNode[] = [];
     const tokenRe = new RegExp(`(${URL_PATTERN_SOURCE}|\\|\\|[^|]+\\|\\|)`, 'gi');
     let last = 0;
@@ -225,8 +201,6 @@ export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
   return (
     <>
       {segments.map((seg, idx) => {
-        const fg = seg.reverse ? seg.bg ?? 'var(--bg)' : seg.fg;
-        const bg = seg.reverse ? seg.fg ?? 'var(--fg)' : seg.bg;
         const style: React.CSSProperties = {
           fontWeight: seg.bold ? 700 : undefined,
           fontStyle: seg.italic ? 'italic' : undefined,
@@ -235,9 +209,18 @@ export const LinkedText: React.FC<LinkedTextProps> = ({ text, networkId }) => {
               .filter(Boolean)
               .join(' ') || undefined,
           fontFamily: seg.mono ? 'var(--mono)' : undefined,
-          color: fg,
-          backgroundColor: bg,
         };
+        if (seg.spoiler && !disableLinks) {
+          return (
+            <span key={idx} style={style}>
+              <SpoilerSpan spoilerColor={seg.fg}>{seg.text}</SpoilerSpan>
+            </span>
+          );
+        }
+        const fg = seg.reverse ? seg.bg ?? 'var(--bg)' : seg.fg;
+        const bg = seg.reverse ? seg.fg ?? 'var(--fg)' : seg.bg;
+        if (fg) style.color = fg;
+        if (bg) style.backgroundColor = bg;
         return (
           <span key={idx} style={style}>
             {renderRichText(seg.text, `s${idx}`)}

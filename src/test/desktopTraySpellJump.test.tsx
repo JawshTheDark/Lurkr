@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   filterSpellcheckLanguages,
   formatTrayTooltip,
+  nextStateOnSessionEnd,
   shouldHideToTrayOnClose,
 } from '../../electron/desktopHelpers';
 import {
@@ -98,6 +99,17 @@ describe('Desktop tray helpers, spellcheck filtering & notification click-to-jum
         isShuttingDown: false,
       }),
     ).toBe(false);
+
+    const sessionEnded = nextStateOnSessionEnd({ isQuitting: false, isShuttingDown: false });
+    expect(sessionEnded).toEqual({ isQuitting: true, isShuttingDown: true });
+    expect(
+      shouldHideToTrayOnClose({
+        closeToTray: true,
+        hasTray: true,
+        ...sessionEnded,
+      }),
+    ).toBe(false);
+    expect(nextStateOnSessionEnd(sessionEnded)).toBe(sessionEnded);
   });
 
   it('formats tray tooltip strings and filters spellcheck languages safely', () => {

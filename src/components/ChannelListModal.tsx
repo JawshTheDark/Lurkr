@@ -3,7 +3,9 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import { Search, RefreshCw, Users, Loader2 } from 'lucide-react';
+import { stripIrcFormatting } from '../utils/mircFormat';
 import { AppModal } from './AppModal';
+import { LinkedText } from './LinkedText';
 import { EMPTY_CHANLIST, useChanlistStore } from '../stores/chanlist';
 import { useBuffersStore } from '../stores/buffers';
 
@@ -35,7 +37,7 @@ export const ChannelListModal: React.FC<ChannelListModalProps> = ({
       ? chanlist.channels.filter(
           (c) =>
             c.channel.toLowerCase().includes(q) ||
-            (c.topic && c.topic.toLowerCase().includes(q)),
+            (c.topic && stripIrcFormatting(c.topic).toLowerCase().includes(q)),
         )
       : chanlist.channels;
     return list.slice(0, 200);
@@ -103,7 +105,11 @@ export const ChannelListModal: React.FC<ChannelListModalProps> = ({
                 </div>
                 {c.topic && (
                   <div className="text-xs text-[var(--text-secondary)] line-clamp-1">
-                    {c.topic}
+                    <LinkedText
+                      text={c.topic}
+                      networkId={networkId ?? undefined}
+                      disableLinks
+                    />
                   </div>
                 )}
               </div>

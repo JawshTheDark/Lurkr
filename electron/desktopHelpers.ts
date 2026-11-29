@@ -8,6 +8,11 @@ export interface CloseToTrayContext {
   isShuttingDown: boolean;
 }
 
+export interface SessionLifecycleState {
+  isQuitting: boolean;
+  isShuttingDown: boolean;
+}
+
 /**
  * Determine whether clicking the window close button should hide the main window
  * to the system tray instead of terminating / closing the window.
@@ -20,6 +25,18 @@ export function shouldHideToTrayOnClose({
   isShuttingDown,
 }: CloseToTrayContext): boolean {
   return Boolean(closeToTray && hasTray && !isQuitting && !isShuttingDown);
+}
+
+/**
+ * Compute updated lifecycle flags on OS `session-end` (`WM_ENDSESSION`).
+ * Synchronous cleanup (saving window state, removing tray icon, wiping ephemeral cache)
+ * should run without calling `win.destroy()`, `app.quit()`, or CRT `app.exit(0)` inline
+ * inside the Win32 WndProc so Electron 43+'s native session-end termination completes
+ * without hitting a 0x80000003 STATUS_BREAKPOINT teardown race.
+ */
+export function nextStateOnSessionEnd(state: SessionLifecycleState): SessionLifecycleState {
+  if (state.isQuitting && state.isShuttingDown) return state;
+  return { isQuitting: true, isShuttingDown: true };
 }
 
 /**

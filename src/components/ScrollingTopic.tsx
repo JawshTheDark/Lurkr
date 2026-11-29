@@ -1,7 +1,8 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { stripIrcFormatting } from '../utils/mircFormat';
 import { LinkedText } from './LinkedText';
 
 interface ScrollingTopicProps {
@@ -94,14 +95,16 @@ export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId
       } as React.CSSProperties)
     : undefined;
 
+  const plainTopic = useMemo(() => stripIrcFormatting(topic), [topic]);
+
   return (
     <div
       ref={viewportRef}
       data-testid="channel-topic"
-      title={topic}
+      title={plainTopic}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      className="hidden md:block flex-1 min-w-0 border-l border-[var(--border)] pl-2 topic-scroll-viewport text-xs text-[var(--text-muted)]"
+      className="hidden md:block flex-1 min-w-0 border-l border-[var(--border)] pl-2 py-0.5 topic-scroll-viewport text-xs text-[var(--text-muted)]"
     >
       <span ref={trackRef} className={trackClass} style={trackStyle}>
         <LinkedText text={topic} networkId={networkId} />
