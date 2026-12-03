@@ -249,7 +249,7 @@ describe('Message sending & wsHub wire protocol', () => {
     });
   });
 
-  it('completes and cycles matching nicks (not selfNick) on Tab and Shift+Tab, and suggests matching nicks on @mention', async () => {
+  it('completes and cycles matching nicks including selfNick on Tab and Shift+Tab, and suggests matching nicks on @mention', async () => {
     useBuffersStore.getState().setMembers(1, '#lobby', [
       { nick: 'Jawsh', user: 'jawsh', host: 'me.net', modes: [], away: false },
       { nick: 'JawshBot', user: 'bot', host: 'bot.net', modes: [], away: false },
@@ -265,7 +265,7 @@ describe('Message sending & wsHub wire protocol', () => {
 
     const textarea = container.querySelector('textarea')!;
 
-    // 1. Tab completion at start of line appends ": " and excludes own nick 'Jawsh'
+    // 1. Tab completion at start of line appends ": " and prioritizes peer matches before selfNick
     act(() => {
       setTextareaValue(textarea, 'al');
       textarea.setSelectionRange(2, 2);
@@ -275,7 +275,7 @@ describe('Message sending & wsHub wire protocol', () => {
     });
     expect(textarea.value).toBe('Alice: ');
 
-    // Second Tab cycles to Alina: (not Jawsh!)
+    // Second Tab cycles to Alina:
     act(() => {
       textarea.setSelectionRange(textarea.value.length, textarea.value.length);
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
@@ -291,13 +291,27 @@ describe('Message sending & wsHub wire protocol', () => {
     });
     expect(textarea.value).toBe('Alice: ');
 
-    // 2. Typing 'j' completes JawshBot (NOT selfNick 'Jawsh')
+    // 2. Typing 'j' prioritizes peer 'JawshBot' first, and second Tab cycles to selfNick 'Jawsh'
     act(() => {
       setTextareaValue(textarea, 'hello j');
       textarea.setSelectionRange(7, 7);
     });
     act(() => {
       textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('hello JawshBot ');
+
+    act(() => {
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('hello Jawsh ');
+
+    act(() => {
+      textarea.setSelectionRange(textarea.value.length, textarea.value.length);
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
     });
     expect(textarea.value).toBe('hello JawshBot ');
 
@@ -314,14 +328,57 @@ describe('Message sending & wsHub wire protocol', () => {
       text: 'hello JawshBot',
     });
 
-    // 3. @mention autocomplete suggests Alice & Alina (NOT Jawsh)
+    // 3. Own nick completes directly in slash commands (channels, DMs, and *status server buffer)
     act(() => {
-      setTextareaValue(textarea, 'ping @al');
-      textarea.setSelectionRange(8, 8);
+      useBuffersStore.getState().setMembers(1, '#lobby', [
+        { nick: 'Jawsh', user: 'jawsh', host: 'me.net', modes: [], away: false },
+        { nick: 'Alice', user: 'alice', host: 'a.net', modes: [], away: false },
+        { nick: 'Alina', user: 'alina', host: 'b.net', modes: [], away: false },
+      ]);
+    });
+    act(() => {
+      setTextareaValue(textarea, '/whois jaw');
+      textarea.setSelectionRange(10, 10);
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/whois Jawsh ');
+
+    act(() => {
+      root!.render(React.createElement(MessageInput, { networkId: 1, target: '*status' }));
+    });
+    const statusTextarea = container.querySelector('textarea')!;
+    act(() => {
+      setTextareaValue(statusTextarea, '/whois jaw');
+      statusTextarea.setSelectionRange(10, 10);
+    });
+    act(() => {
+      statusTextarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(statusTextarea.value).toBe('/whois Jawsh ');
+
+    act(() => {
+      root!.render(React.createElement(MessageInput, { networkId: 1, target: '#lobby' }));
+    });
+
+    // 4. @mention autocomplete suggests Alice & Alina
+    const lobbyTextarea = container.querySelector('textarea')!;
+    act(() => {
+      setTextareaValue(lobbyTextarea, 'ping @al');
+      lobbyTextarea.setSelectionRange(8, 8);
     });
     const mentionBtns = Array.from(container.querySelectorAll('button')).map((b) => b.textContent || '');
     expect(mentionBtns.join(' ')).toContain('Alice');
     expect(mentionBtns.join(' ')).toContain('Alina');
     expect(mentionBtns.join(' ')).not.toContain('JawshBot');
+
+    // And @jaw suggests selfNick 'Jawsh'
+    act(() => {
+      setTextareaValue(lobbyTextarea, 'ping @jaw');
+      lobbyTextarea.setSelectionRange(9, 9);
+    });
+    const selfMentionBtns = Array.from(container.querySelectorAll('button')).map((b) => b.textContent || '');
+    expect(selfMentionBtns.join(' ')).toContain('Jawsh');
   });
 });

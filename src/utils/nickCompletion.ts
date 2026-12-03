@@ -7,7 +7,9 @@ import { isChannelTarget } from '../shared/channels.js';
 // MessageInput and the @-triggered NickPicker. Returns nicks matching `prefix`
 // (case-insensitive), with `recent: true` marking entries that come from the
 // speakers map (reverse-chronological) and `recent: false` marking remaining
-// channel members (alphabetical). The caller's own nick is excluded.
+// channel members (alphabetical), followed by the caller's own nick when
+// `includeSelf` is enabled (true by default) so commands like `/whois <self>`
+// and self-mentions complete across channels, DMs, and status buffers.
 //
 // Membership filter: for channel buffers, speakers that are no longer present
 // (parted/quit) are dropped so completion only surfaces people who can still
@@ -40,6 +42,7 @@ interface SpeakerEntry {
 }
 
 interface BufferForCompletion {
+  kind?: string;
   target?: string;
   members?: Member[];
   speakers?: Record<string, SpeakerEntry>;
@@ -63,6 +66,11 @@ function matches(lower: string, nick: string, displayName: string | null): boole
   return name.split(/\s+/).some((word) => word.startsWith(lower));
 }
 
+export interface NickCompletionOptions {
+  /** Include `selfNick` as a fallback candidate after peer matches (default: true). */
+  includeSelf?: boolean;
+}
+
 export function buildNickCandidates(
   buf: BufferForCompletion | null | undefined,
   selfNick: string | null | undefined,
@@ -70,20 +78,27 @@ export function buildNickCandidates(
   isIgnored?: ((nick: string, userhost: string | null) => boolean) | null,
   // The plain display name for a nick, where the network carries one (#607).
   displayNameOf?: ((nick: string) => string | null) | null,
+  opts?: NickCompletionOptions,
 ): NickCandidate[] {
-  if (!buf) return [];
+  const includeSelf = opts?.includeSelf !== false;
+  if (!buf && !(includeSelf && selfNick)) return [];
   const lower = (prefix || '').toLowerCase();
   const seen = new Set<string>();
   if (selfNick) seen.add(selfNick.toLowerCase());
   const nameOf = (nick: string) => displayNameOf?.(nick) ?? null;
 
-  const memberNames = (buf.members || [])
+  const rawMemberNames = (buf?.members || [])
     .map((m) => (typeof m === 'string' ? m : m.nick))
     .filter((n): n is string => !!n);
+  // DM buffers can have an unpopulated members list; include the DM peer when missing.
+  const memberNames =
+    rawMemberNames.length === 0 && buf?.kind === 'dm' && buf.target
+      ? [buf.target]
+      : rawMemberNames;
   const memberLcSet = new Set(memberNames.map((n) => n.toLowerCase()));
-  const filterSpeakersByMembership = isChannelTarget(buf.target);
+  const filterSpeakersByMembership = isChannelTarget(buf?.target);
   const memberByLc = new Map<string, Member>();
-  for (const m of buf.members || []) {
+  for (const m of buf?.members || []) {
     const nick = typeof m === 'string' ? m : m?.nick;
     if (nick) memberByLc.set(nick.toLowerCase(), m);
   }
@@ -96,7 +111,7 @@ export function buildNickCandidates(
 
   const out: NickCandidate[] = [];
 
-  const speakers = Object.values(buf.speakers || {}).toSorted((a, b) => b.lastTime - a.lastTime);
+  const speakers = Object.values(buf?.speakers || {}).toSorted((a, b) => b.lastTime - a.lastTime);
   for (const s of speakers) {
     const lc = s.nick.toLowerCase();
     if (seen.has(lc)) continue;
@@ -117,6 +132,17 @@ export function buildNickCandidates(
     if (isIgnored && isIgnored(n, memberUserhost(n))) continue;
     seen.add(lc);
     out.push({ nick: n, recent: false, ...(name ? { displayName: name } : {}) });
+  }
+
+  if (includeSelf && selfNick) {
+    const selfName = nameOf(selfNick);
+    if (matches(lower, selfNick, selfName)) {
+      out.push({
+        nick: selfNick,
+        recent: false,
+        ...(selfName ? { displayName: selfName } : {}),
+      });
+    }
   }
 
   return out;

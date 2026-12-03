@@ -421,12 +421,13 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     // 3. @nick mention
     const before = text.slice(0, caret);
     const atMatch = /(?:^|\s)@([^\s]*)$/.exec(before);
-    if (atMatch && buffer) {
+    const selfNick = netState?.nick || network?.nick || '';
+    if (atMatch && (buffer || selfNick)) {
       const prefix = atMatch[1];
       const start = caret - prefix.length - 1; // include '@'
       const candidates = buildNickCandidates(
         buffer,
-        netState?.nick || network?.nick || '',
+        selfNick,
         prefix,
         isIgnored,
       ).slice(0, 8);
@@ -918,13 +919,9 @@ export const MessageInput: React.FC<MessageInputProps> = ({
           candidates = buildChannelCandidates(allBufs, token, (t) =>
             recentRank(bufferKey(networkId, t)),
           );
-        } else if (buffer) {
-          const completionBuf =
-            buffer.kind === 'dm' && buffer.members.length === 0
-              ? { ...buffer, members: [{ nick: buffer.target, user: null, host: null, modes: [], away: false }] }
-              : buffer;
+        } else if (buffer || selfNick) {
           candidates = buildNickCandidates(
-            completionBuf,
+            buffer,
             selfNick,
             token,
             isIgnored,
