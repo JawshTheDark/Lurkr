@@ -22,6 +22,7 @@ import { useAuthStore } from '../stores/auth';
 import { useBuffersStore } from '../stores/buffers';
 import { useConfigStore } from '../stores/config';
 import { useDraftStore } from '../stores/drafts';
+import { useInputHistoryStore } from '../stores/inputHistory';
 import { useNetworksStore } from '../stores/networks';
 import { useRedactionsStore } from '../stores/redactions';
 import { useSettingsStore } from '../stores/settings';
@@ -64,6 +65,7 @@ describe('Lurker v2.7.2 & main parity', () => {
     useNetworksStore.getState().reset();
     useBuffersStore.getState().reset();
     useDraftStore.getState().reset();
+    useInputHistoryStore.getState().reset();
     useAliasesStore.setState({ aliases: [], loaded: true } as any);
     useRedactionsStore.getState().reset();
     useWhoisStore.getState().reset();
@@ -326,6 +328,119 @@ describe('Lurker v2.7.2 & main parity', () => {
     });
     expect(textarea.value).toBe('');
     expect(container.querySelector('[data-testid="command-usage-line"]')).toBeNull();
+  });
+
+  it('cycles slash commands on Tab without deleting arguments, handles ArrowUp recall & Home cleanly, and runs exact optional commands on Enter', async () => {
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(MessageInput, { networkId: 1, target: '#lobby' }));
+    });
+
+    const textarea = container.querySelector('textarea')!;
+
+    // 1. Tab on /m completes /msg with usage line, then Tab/Shift+Tab cycle /msg <-> /me <-> /mode
+    act(() => {
+      setTextareaValue(textarea, '/m');
+    });
+    expect(container.textContent).toContain('/msg');
+    expect(container.textContent).toContain('/me');
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/msg ');
+    expect(textarea.selectionStart).toBe(5);
+    expect(container.querySelector('[data-testid="command-usage-line"]')?.textContent).toContain('/msg');
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/me ');
+    expect(textarea.selectionStart).toBe(4);
+    expect(container.querySelector('[data-testid="command-usage-line"]')?.textContent).toContain('/me <action>');
+
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(textarea.value).toBe('/msg ');
+
+    // Typing an argument prefix then Tab completes nick cleanly
+    act(() => {
+      setTextareaValue(textarea, '/whois al');
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/whois alice ');
+
+    // 2. Editing verb ahead of existing arguments preserves all arguments after Tab/cycle
+    act(() => {
+      setTextareaValue(textarea, '/m alice hello world', 2);
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/msg alice hello world');
+    expect(textarea.selectionStart).toBe(5);
+
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/me alice hello world');
+
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(textarea.value).toBe('/msg alice hello world');
+
+    // 3. Home (caret = 0) does NOT open slash command dropdown or wipe /msg on Enter
+    act(() => {
+      textarea.setSelectionRange(0, 0);
+      textarea.dispatchEvent(new KeyboardEvent('keyup', { key: 'Home', bubbles: true }));
+    });
+    expect(container.textContent).not.toContain('/join<');
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(acked).toContainEqual({
+      type: 'send',
+      networkId: 1,
+      target: 'alice',
+      text: 'hello world',
+    });
+
+    // 4. ArrowUp history recall places caret at end, shows usage, and Enter sends the recalled command instead of deleting it
+    act(() => {
+      textarea.setSelectionRange(0, 0);
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/msg alice hello world');
+    expect(textarea.selectionStart).toBe('/msg alice hello world'.length);
+    expect(container.querySelector('[data-testid="command-usage-line"]')?.textContent).toContain('<message>');
+
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(acked.filter((a) => a.target === 'alice' && a.text === 'hello world')).toHaveLength(2);
+
+    // 5. Typing an exact optional-arg command (/away) executes on first Enter
+    act(() => {
+      setTextareaValue(textarea, '/away');
+    });
+    await act(async () => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      await Promise.resolve();
+    });
+    expect(sent).toContainEqual({ type: 'away', networkId: 1, message: 'Away' });
   });
 
   it('shows avatars lurker-previews note (#1380) once checked and formats push errors (#1379)', () => {

@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Paperclip,
   Palette,
@@ -29,7 +29,12 @@ import { useDesktopUiStore } from '../stores/desktopUi';
 import { useAliasesStore } from '../stores/aliases';
 import { socketSend, socketSendWithAck } from '../services/socketBus';
 import { dispatchSlashCommand, SLASH_COMMANDS } from '../lib/commands/dispatch';
-import { usageHint, usageVerb, type UsageHint } from '../lib/commands/usageHint';
+import {
+  commandHasRequiredArgs,
+  usageHint,
+  usageVerb,
+  type UsageHint,
+} from '../lib/commands/usageHint';
 import { isChannelTarget } from '../shared/channels';
 import {
   buildCapabilityContext,
@@ -78,9 +83,34 @@ interface MessageInputProps {
 }
 
 type SuggestItem =
-  | { kind: 'command'; label: string; detail: string; insert: string }
+  | {
+      kind: 'command';
+      name: string;
+      args: string;
+      label: string;
+      detail: string;
+      start: number;
+      end: number;
+    }
   | { kind: 'emoji'; label: string; detail: string; insert: string; start: number; end: number }
   | { kind: 'nick'; label: string; detail?: string; insert: string; start: number; end: number };
+
+/** Replace `[0, verbSpanEnd]` with `/<commandName> ` while keeping trailing arguments intact. */
+function replaceCommandVerb(
+  current: string,
+  verbSpanEnd: number,
+  commandName: string,
+): { next: string; end: number } {
+  const rest = current.slice(verbSpanEnd).replace(/^\s+/, '');
+  const prefix = `/${commandName} `;
+  return { next: `${prefix}${rest}`, end: prefix.length };
+}
+
+function shouldExecuteExactCommandOnEnter(currentText: string, item?: SuggestItem): boolean {
+  if (!item || item.kind !== 'command') return false;
+  if (commandHasRequiredArgs(item.args)) return false;
+  return currentText.trim().toLowerCase() === `/${item.name}`;
+}
 
 export const MessageInput: React.FC<MessageInputProps> = ({
   networkId,
@@ -193,12 +223,28 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
   // Tab completion cycling state
   const tabStateRef = useRef<{
+    kind: 'command' | 'token';
     candidates: string[];
     index: number;
     start: number;
     end: number;
     isStartOfLine: boolean;
   } | null>(null);
+  const pendingSelectionRef = useRef<{ start: number; end: number; focus?: boolean } | null>(null);
+
+  useLayoutEffect(() => {
+    const pending = pendingSelectionRef.current;
+    const el = textareaRef.current;
+    if (!pending || !el) return;
+    pendingSelectionRef.current = null;
+    if (pending.focus) el.focus();
+    el.setSelectionRange(pending.start, pending.end);
+  }, [text, caretPos]);
+
+  const syncCaretFromTarget = useCallback((el: HTMLTextAreaElement) => {
+    if (pendingSelectionRef.current) return;
+    setCaretPos(el.selectionStart ?? el.value.length);
+  }, []);
 
   // Sync draft when switching buffers
   useEffect(() => {
@@ -225,26 +271,6 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     el.style.height = 'auto';
     el.style.height = `${Math.max(36, Math.min(el.scrollHeight, 180))}px`;
   }, [text]);
-
-  // Register insert URL callback for uploads
-  useEffect(() => {
-    if (threadRootMsgid) return; // main composer registers; thread panel handles its own or shares
-    const unsub = onInsertUrl((url: string) => {
-      const el = textareaRef.current;
-      const start = el?.selectionStart ?? text.length;
-      const end = el?.selectionEnd ?? text.length;
-      const next = insertWithPadding(text, start, end, url);
-      setText(next.text);
-      useDraftStore.getState().setDraft(networkId, target, next.text);
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-          textareaRef.current.setSelectionRange(next.caret, next.caret);
-        }
-      });
-    });
-    return unsub;
-  }, [networkId, target, text, threadRootMsgid]);
 
   const clearTypingTimer = useCallback(() => {
     if (typingPauseTimerRef.current) {
@@ -292,15 +318,38 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   }, [menuOpen, formatOpen]);
 
   const updateText = useCallback(
-    (next: string, opts?: { suppressTyping?: boolean; caret?: number }) => {
+    (
+      next: string,
+      opts?: {
+        suppressTyping?: boolean;
+        caret?: number;
+        selectionEnd?: number;
+        syncCaret?: boolean;
+        focus?: boolean;
+        preserveTabState?: boolean;
+      },
+    ) => {
       textRef.current = next;
       setText(next);
       const nextCaret =
-        opts?.caret ?? Math.min(textareaRef.current?.selectionStart ?? next.length, next.length);
+        opts?.caret !== undefined ? Math.max(0, Math.min(next.length, opts.caret)) : next.length;
+      const nextSelEnd =
+        opts?.selectionEnd !== undefined
+          ? Math.max(nextCaret, Math.min(next.length, opts.selectionEnd))
+          : nextCaret;
       setCaretPos(nextCaret);
+      if (opts?.syncCaret || opts?.caret === undefined) {
+        pendingSelectionRef.current = {
+          start: nextCaret,
+          end: nextSelEnd,
+          focus: opts?.focus,
+        };
+      }
       const nextVerb = usageVerb(next);
       setUsageDismissedFor((prev) => (prev && prev === nextVerb ? prev : null));
-      tabStateRef.current = null;
+      if (!opts?.preserveTabState) {
+        tabStateRef.current = null;
+      }
       if (!threadRootMsgid) {
         useDraftStore.getState().setDraft(networkId, target, next);
       }
@@ -350,6 +399,20 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     [isServerBuffer, networkId, target, threadRootMsgid, netState?.state, clearTypingTimer, emitTypingDoneIfActive],
   );
 
+  // Register insert URL callback for uploads
+  useEffect(() => {
+    if (threadRootMsgid) return; // main composer registers; thread panel handles its own or shares
+    const unsub = onInsertUrl((url: string) => {
+      const el = textareaRef.current;
+      const cur = textRef.current;
+      const start = Math.min(el?.selectionStart ?? cur.length, cur.length);
+      const end = Math.min(Math.max(start, el?.selectionEnd ?? cur.length), cur.length);
+      const next = insertWithPadding(cur, start, end, url);
+      updateText(next.text, { caret: next.caret, syncCaret: true, focus: true });
+    });
+    return unsub;
+  }, [threadRootMsgid, updateText]);
+
   const availableSlashCommands = useMemo(() => {
     const ownNick = netState?.nick || network?.nick || '';
     const selfMember =
@@ -376,11 +439,18 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
   // Suggestions (slash commands, :emoji:, @nick)
   const suggestions = useMemo<SuggestItem[]>(() => {
-    const el = textareaRef.current;
-    const caret = Math.min(el?.selectionStart ?? caretPos, text.length);
+    const caret = Math.max(0, Math.min(caretPos, text.length));
 
-    // 1. Slash command at start of input
-    if (text.startsWith('/') && !text.slice(0, caret).includes(' ') && !text.includes('\n')) {
+    // 1. Slash command at start of input (only when caret is inside the verb, after '/')
+    if (
+      text.startsWith('/') &&
+      !text.startsWith('//') &&
+      caret >= 1 &&
+      !text.slice(0, caret).includes(' ') &&
+      !text.includes('\n')
+    ) {
+      const wsIdx = text.search(/\s/);
+      const verbEnd = wsIdx === -1 ? text.length : wsIdx;
       const q = text.slice(1, caret).toLowerCase();
       const prefixMatches = availableSlashCommands.filter((c) => c.name.startsWith(q));
       const subMatches =
@@ -391,9 +461,12 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         .slice(0, 15)
         .map((c) => ({
           kind: 'command',
+          name: c.name,
+          args: c.args,
           label: `/${c.name}`,
           detail: `${c.args ? c.args + ' — ' : ''}${c.description}`,
-          insert: `/${c.name} `,
+          start: 0,
+          end: verbEnd,
         }));
     }
 
@@ -462,28 +535,29 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
   useEffect(() => {
     setSuggestIdx(0);
-  }, [suggestions.length]);
+  }, [suggestions]);
 
   const applySuggestion = useCallback(
-    (item: SuggestItem) => {
+    (item: SuggestItem, opts?: { preserveTabState?: boolean }) => {
+      const cur = textRef.current;
       let next = '';
       let newCaret = 0;
       if (item.kind === 'command') {
-        next = item.insert;
-        newCaret = next.length;
+        const replaced = replaceCommandVerb(cur, item.end, item.name);
+        next = replaced.next;
+        newCaret = replaced.end;
       } else {
-        next = text.slice(0, item.start) + item.insert + text.slice(item.end);
+        next = cur.slice(0, item.start) + item.insert + cur.slice(item.end);
         newCaret = item.start + item.insert.length;
       }
-      updateText(next, { caret: newCaret });
-      requestAnimationFrame(() => {
-        if (textareaRef.current) {
-          textareaRef.current.focus();
-          textareaRef.current.setSelectionRange(newCaret, newCaret);
-        }
+      updateText(next, {
+        caret: newCaret,
+        syncCaret: true,
+        focus: true,
+        preserveTabState: opts?.preserveTabState,
       });
     },
-    [text, updateText],
+    [updateText],
   );
 
   // Send logic
@@ -656,16 +730,11 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               const start = Math.min(rawStart, cur.length);
               const end = Math.min(Math.max(start, rawEnd), cur.length);
               const next = insertWithPadding(cur, start, end, res.url);
-              textRef.current = next.text;
-              updateText(next.text);
-              if (!sendWhenUploadedRef.current) {
-                requestAnimationFrame(() => {
-                  if (textareaRef.current) {
-                    textareaRef.current.focus();
-                    textareaRef.current.setSelectionRange(next.caret, next.caret);
-                  }
-                });
-              }
+              updateText(next.text, {
+                caret: next.caret,
+                syncCaret: true,
+                focus: !sendWhenUploadedRef.current,
+              });
             }
             return true;
           } catch (err: any) {
@@ -777,13 +846,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     if (threadRootMsgid || !pendingComposeInsert) return;
     const { text: inserted, nonce } = pendingComposeInsert;
     useDesktopUiStore.getState().consumeComposeInsert(nonce);
-    updateText(inserted);
-    requestAnimationFrame(() => {
-      if (textareaRef.current) {
-        textareaRef.current.focus();
-        textareaRef.current.setSelectionRange(inserted.length, inserted.length);
-      }
-    });
+    updateText(inserted, { caret: inserted.length, syncCaret: true, focus: true });
   }, [pendingComposeInsert, threadRootMsgid, updateText]);
 
   useEffect(() => {
@@ -838,12 +901,11 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         openCode,
         closeCode,
       });
-      updateText(res.text);
-      requestAnimationFrame(() => {
-        const targetEl = textareaRef.current;
-        if (!targetEl) return;
-        targetEl.focus();
-        targetEl.setSelectionRange(res.selectionStart, res.selectionEnd);
+      updateText(res.text, {
+        caret: res.selectionStart,
+        selectionEnd: res.selectionEnd,
+        syncCaret: true,
+        focus: true,
       });
     },
     [updateText],
@@ -871,14 +933,37 @@ export const MessageInput: React.FC<MessageInputProps> = ({
           setSuggestIdx((i) => (i - 1 + suggestions.length) % suggestions.length);
           return;
         }
-        if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+        const activeIdx = suggestIdx >= 0 && suggestIdx < suggestions.length ? suggestIdx : 0;
+        const selected = suggestions[activeIdx];
+        if (e.key === 'Tab') {
           e.preventDefault();
-          applySuggestion(suggestions[suggestIdx] || suggestions[0]);
+          if (selected.kind === 'command') {
+            applySuggestion(selected, { preserveTabState: true });
+            tabStateRef.current = {
+              kind: 'command',
+              candidates: suggestions
+                .filter((s): s is Extract<SuggestItem, { kind: 'command' }> => s.kind === 'command')
+                .map((s) => s.name),
+              index: activeIdx,
+              start: 0,
+              end: selected.name.length + 2,
+              isStartOfLine: true,
+            };
+          } else {
+            applySuggestion(selected);
+          }
           return;
+        }
+        if (e.key === 'Enter' && !e.shiftKey) {
+          if (!shouldExecuteExactCommandOnEnter(textRef.current, selected)) {
+            e.preventDefault();
+            applySuggestion(selected);
+            return;
+          }
         }
       }
 
-      // Tab completion (nicks & channels)
+      // Tab completion (commands, nicks & channels)
       if (e.key === 'Tab') {
         e.preventDefault();
         const el = e.currentTarget;
@@ -889,16 +974,24 @@ export const MessageInput: React.FC<MessageInputProps> = ({
           const ts = tabStateRef.current;
           const nextIdx = (ts.index + (e.shiftKey ? -1 : 1) + ts.candidates.length) % ts.candidates.length;
           const cand = ts.candidates[nextIdx];
+          if (ts.kind === 'command') {
+            const replaced = replaceCommandVerb(cur, ts.end, cand);
+            ts.index = nextIdx;
+            ts.end = replaced.end;
+            updateText(replaced.next, {
+              caret: replaced.end,
+              syncCaret: true,
+              preserveTabState: true,
+            });
+            return;
+          }
           const suffix = ts.isStartOfLine && !cand.startsWith('#') ? ': ' : ' ';
           const inserted = cand + suffix;
           const next = cur.slice(0, ts.start) + inserted + cur.slice(ts.end);
+          const newEnd = ts.start + inserted.length;
           ts.index = nextIdx;
-          ts.end = ts.start + inserted.length;
-          textRef.current = next;
-          setText(next);
-          setCaretPos(ts.end);
-          if (!threadRootMsgid) useDraftStore.getState().setDraft(networkId, target, next);
-          requestAnimationFrame(() => el.setSelectionRange(ts.end, ts.end));
+          ts.end = newEnd;
+          updateText(next, { caret: newEnd, syncCaret: true, preserveTabState: true });
           return;
         }
         tabStateRef.current = null;
@@ -935,17 +1028,14 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         const next = cur.slice(0, start) + inserted + cur.slice(caret);
         const newEnd = start + inserted.length;
         tabStateRef.current = {
+          kind: 'token',
           candidates,
           index: 0,
           start,
           end: newEnd,
           isStartOfLine,
         };
-        textRef.current = next;
-        setText(next);
-        setCaretPos(newEnd);
-        if (!threadRootMsgid) useDraftStore.getState().setDraft(networkId, target, next);
-        requestAnimationFrame(() => el.setSelectionRange(newEnd, newEnd));
+        updateText(next, { caret: newEnd, syncCaret: true, preserveTabState: true });
         return;
       }
 
@@ -1102,12 +1192,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         const glyph = emojiTable[completed.name];
         const next = val.slice(0, completed.start) + glyph + val.slice(completed.end);
         const newCaret = completed.start + glyph.length;
-        updateText(next, { caret: newCaret });
-        requestAnimationFrame(() => {
-          if (textareaRef.current) {
-            textareaRef.current.setSelectionRange(newCaret, newCaret);
-          }
-        });
+        updateText(next, { caret: newCaret, syncCaret: true });
         return;
       }
       updateText(val, { caret });
@@ -1391,10 +1476,11 @@ export const MessageInput: React.FC<MessageInputProps> = ({
                 type="button"
                 onClick={() => {
                   const el = textareaRef.current;
-                  const start = el?.selectionStart ?? text.length;
-                  const end = el?.selectionEnd ?? text.length;
-                  const next = insertWithPadding(text, start, end, u.url);
-                  updateText(next.text);
+                  const cur = textRef.current;
+                  const start = Math.min(el?.selectionStart ?? cur.length, cur.length);
+                  const end = Math.min(Math.max(start, el?.selectionEnd ?? cur.length), cur.length);
+                  const next = insertWithPadding(cur, start, end, u.url);
+                  updateText(next.text, { caret: next.caret, syncCaret: true, focus: true });
                   setMenuOpen(false);
                 }}
                 className="w-full flex items-center justify-between gap-2 rounded px-2 py-1.5 text-left text-xs hover:bg-[var(--bg-hover)]"
@@ -1542,13 +1628,15 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               textRef.current = e.target.value;
               handleChange(e);
             }}
-            onKeyUp={(e) => setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-            onClick={(e) => setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
-            onSelect={(e) => setCaretPos(e.currentTarget.selectionStart ?? e.currentTarget.value.length)}
+            onKeyUp={(e) => syncCaretFromTarget(e.currentTarget)}
+            onClick={(e) => syncCaretFromTarget(e.currentTarget)}
+            onSelect={(e) => syncCaretFromTarget(e.currentTarget)}
             onKeyDown={(e) => {
+              const activeSuggestion = suggestions[suggestIdx] || suggestions[0];
               const wantsSubmit =
                 !e.nativeEvent.isComposing &&
-                suggestions.length === 0 &&
+                (suggestions.length === 0 ||
+                  shouldExecuteExactCommandOnEnter(textRef.current, activeSuggestion)) &&
                 ((enterSends && e.key === 'Enter' && !e.shiftKey) ||
                   (!enterSends && e.key === 'Enter' && (e.ctrlKey || e.metaKey)));
               if (wantsSubmit && activeUploadsRef.current.size > 0) {

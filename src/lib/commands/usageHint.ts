@@ -23,6 +23,7 @@ const REST_ARG_NAMES = new Set([
   'text',
   'new topic',
   'topic',
+  'realname',
   'command',
   'commands',
   'commands...',
@@ -32,6 +33,12 @@ const REST_ARG_NAMES = new Set([
   'args',
   'packs',
 ]);
+
+/** Whether a command spec requires at least one mandatory `<arg>` token. */
+export function commandHasRequiredArgs(argsSpec: string): boolean {
+  if (!argsSpec.trim()) return false;
+  return tokenizeArgsSpec(argsSpec.trim()).some((tok) => tok.startsWith('<'));
+}
 
 /**
  * Extract the slash-command verb once at least one whitespace follows it.
