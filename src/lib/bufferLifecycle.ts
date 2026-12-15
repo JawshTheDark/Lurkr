@@ -45,6 +45,7 @@ const participants: Array<() => Partial<BufferLifecycleParticipant>> = [
   () => useBuffersStore.getState(),
   () => useNetworksStore.getState(),
   () => useNavHistoryStore.getState(),
+  () => useRecentBuffersStore.getState(),
   () => useDraftStore.getState(),
   () => usePinsStore.getState(),
   () => useFavoritesStore.getState(),

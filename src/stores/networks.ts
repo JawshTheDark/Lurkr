@@ -5,6 +5,7 @@ import { create } from 'zustand';
 import { api } from '../api';
 import { useAuthStore } from './auth';
 import { useNickMetadataStore } from './nickMetadata';
+import { useRecentBuffersStore } from './recentBuffers';
 import { isVirtualKey } from '../lib/virtualBuffers';
 import { dccChatPeer, isDccChatTarget } from '../shared/channels';
 import type { MultilineLimits } from '../utils/messageSplit';
@@ -376,10 +377,15 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
     }
   },
   setActive: (networkId, target) => {
-    set({ activeKey: networkId == null ? target : `${networkId}::${target}` });
+    const key = networkId == null ? target : `${networkId}::${target}`;
+    set({ activeKey: key });
+    useRecentBuffersStore.getState().record(key);
   },
   clearActive: () => set({ activeKey: null }),
-  activateVirtual: (key) => set({ activeKey: key }),
+  activateVirtual: (key) => {
+    set({ activeKey: key });
+    useRecentBuffersStore.getState().record(key);
+  },
 
   applySnapshot: (networks) => {
     const prevStates = get().states;

@@ -12,8 +12,10 @@ import { useBuffersStore } from '../stores/buffers';
 import { useDraftStore } from '../stores/drafts';
 import { useNetworksStore } from '../stores/networks';
 import { useReactionsStore } from '../stores/reactions';
+import { useRecentBuffersStore } from '../stores/recentBuffers';
 import { useThreadsStore } from '../stores/threads';
 import { useToastsStore } from '../stores/toasts';
+import { bufferClosed, bufferRenamed } from '../lib/bufferLifecycle';
 import { registerSocketSenders, type AckResult } from '../services/socketBus';
 
 (globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -51,6 +53,7 @@ describe('Message sending & wsHub wire protocol', () => {
 
     useNetworksStore.getState().reset();
     useBuffersStore.getState().reset();
+    useRecentBuffersStore.getState().reset();
     useDraftStore.getState().reset();
     useToastsStore.setState({ items: [] });
     useThreadsStore.getState().reset();
@@ -380,5 +383,106 @@ describe('Message sending & wsHub wire protocol', () => {
     });
     const selfMentionBtns = Array.from(container.querySelectorAll('button')).map((b) => b.textContent || '');
     expect(selfMentionBtns.join(' ')).toContain('Jawsh');
+  });
+
+  it('always completes the current channel first on # Tab while in a channel, followed by MRU then alphabetical', () => {
+    const buffers = useBuffersStore.getState();
+    buffers.ensure(1, '#alpha', 11);
+    buffers.setJoined(1, '#alpha', true);
+    buffers.ensure(1, '#general', 12);
+    buffers.setJoined(1, '#general', true);
+    buffers.ensure(1, '#bots', 13);
+    buffers.setJoined(1, '#bots', false); // parted channel must not be suggested
+    buffers.ensure(1, '#Zebra', 14);
+    // Deliberately leave #Zebra without activate() or setJoined(..., true) first to test cold render
+
+    root = createRoot(container);
+    act(() => {
+      root!.render(React.createElement(MessageInput, { networkId: 1, target: '#zebra' }));
+    });
+    const textarea = container.querySelector('textarea')!;
+
+    // 1. Cold channel render without MRU history: current channel (#Zebra) is still offered first
+    act(() => {
+      setTextareaValue(textarea, '#');
+      textarea.setSelectionRange(1, 1);
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('#Zebra ');
+
+    // Cycling walks remaining joined channels alphabetically (#alpha -> #general) and wraps, excluding parted #bots
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('#alpha ');
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('#general ');
+    act(() => {
+      textarea.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'Tab', shiftKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(textarea.value).toBe('#alpha ');
+
+    // 2. Activating buffers records MRU order: after visiting #general then returning to #Zebra,
+    // Tab offers #Zebra first, then MRU #general, then alphabetical #alpha.
+    act(() => {
+      useBuffersStore.getState().setJoined(1, '#Zebra', true);
+      useBuffersStore.getState().activate(1, '#general');
+      useBuffersStore.getState().activate(1, '#Zebra');
+    });
+    act(() => {
+      setTextareaValue(textarea, '/mode #');
+      textarea.setSelectionRange(7, 7);
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/mode #Zebra ');
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/mode #general ');
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('/mode #alpha ');
+
+    // 3. Prefix not matching current channel still matches other joined channels
+    act(() => {
+      setTextareaValue(textarea, 'see #g');
+      textarea.setSelectionRange(6, 6);
+    });
+    act(() => {
+      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(textarea.value).toBe('see #general ');
+
+    // 4. Inside a DM buffer, # Tab orders joined channels by recorded MRU (#Zebra, #general, #alpha)
+    act(() => {
+      useBuffersStore.getState().ensure(1, 'Alice', 20);
+      useBuffersStore.getState().activate(1, 'Alice');
+      root!.render(React.createElement(MessageInput, { networkId: 1, target: 'Alice' }));
+    });
+    const dmTextarea = container.querySelector('textarea')!;
+    act(() => {
+      setTextareaValue(dmTextarea, '#');
+      dmTextarea.setSelectionRange(1, 1);
+    });
+    act(() => {
+      dmTextarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    });
+    expect(dmTextarea.value).toBe('#Zebra ');
+
+    // 5. Recent buffer lifecycle hooks rekey on rename and drop on close
+    act(() => {
+      bufferRenamed(1, '#zebra', '#Renamed');
+      bufferClosed(1, '#alpha');
+    });
+    expect(useRecentBuffersStore.getState().keys).toEqual(['1::Alice', '1::#Renamed', '1::#general']);
   });
 });

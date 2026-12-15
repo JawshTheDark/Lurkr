@@ -1006,12 +1006,29 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
         let candidates: string[] = [];
         if (token.startsWith('#')) {
-          const allBufs = Object.values(useBuffersStore.getState().buffers).filter(
-            (b) => b.networkId === networkId && b.joined !== false,
+          const currentChannelTarget =
+            buffer?.kind === 'channel'
+              ? buffer.target
+              : isChannelTarget(target)
+                ? target
+                : null;
+          const currentChannelLower = currentChannelTarget?.toLowerCase() ?? null;
+          const rawBufs = Object.values(useBuffersStore.getState().buffers).filter(
+            (b) =>
+              b.networkId === networkId &&
+              (b.joined !== false ||
+                (currentChannelLower !== null && b.target.toLowerCase() === currentChannelLower)),
           );
-          candidates = buildChannelCandidates(allBufs, token, (t) =>
-            recentRank(bufferKey(networkId, t)),
-          );
+          const allBufs =
+            currentChannelTarget &&
+            currentChannelLower &&
+            !rawBufs.some((b) => b.target.toLowerCase() === currentChannelLower)
+              ? [...rawBufs, { target: currentChannelTarget }]
+              : rawBufs;
+          candidates = buildChannelCandidates(allBufs, token, (t) => {
+            if (currentChannelLower && t.toLowerCase() === currentChannelLower) return -1;
+            return recentRank(bufferKey(networkId, t));
+          });
         } else if (buffer || selfNick) {
           candidates = buildNickCandidates(
             buffer,

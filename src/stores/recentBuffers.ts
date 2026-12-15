@@ -12,20 +12,57 @@ interface RecentBuffersState {
   keys: string[];
   record: (key: string) => void;
   rank: (key: string) => number;
+  dropBuffer: (networkId: number | string | null, target: string) => void;
+  rekeyBuffer: (networkId: number | string | null, from: string, to: string) => void;
   reset: () => void;
+}
+
+function makeBufferKey(networkId: number | string | null, target: string): string {
+  return networkId == null ? target : `${networkId}::${target}`;
 }
 
 export const useRecentBuffersStore = create<RecentBuffersState>((set, get) => ({
   keys: [],
   record: (key) =>
     set((s) => {
-      const r: RecentBuffers = { keys: [...s.keys] };
-      if (!recordRecent(r, key)) return s;
+      const lower = key.toLowerCase();
+      const deduped = s.keys.filter((entry) => entry === key || entry.toLowerCase() !== lower);
+      const r: RecentBuffers = { keys: deduped };
+      const changed = recordRecent(r, key) || deduped.length !== s.keys.length;
+      if (!changed) return s;
       return { keys: r.keys };
     }),
   rank: (key) => {
-    const idx = get().keys.indexOf(key);
-    return idx === -1 ? Infinity : idx;
+    const keys = get().keys;
+    const exact = keys.indexOf(key);
+    if (exact !== -1) return exact;
+    const lower = key.toLowerCase();
+    const ci = keys.findIndex((entry) => entry.toLowerCase() === lower);
+    return ci === -1 ? Infinity : ci;
+  },
+  dropBuffer: (networkId, target) => {
+    const lower = makeBufferKey(networkId, target).toLowerCase();
+    set((s) => {
+      const keys = s.keys.filter((entry) => entry.toLowerCase() !== lower);
+      return keys.length === s.keys.length ? s : { keys };
+    });
+  },
+  rekeyBuffer: (networkId, from, to) => {
+    const fromLower = makeBufferKey(networkId, from).toLowerCase();
+    const toKey = makeBufferKey(networkId, to);
+    set((s) => {
+      if (!s.keys.some((entry) => entry.toLowerCase() === fromLower)) return s;
+      const seen = new Set<string>();
+      const keys: string[] = [];
+      for (const entry of s.keys) {
+        const mapped = entry.toLowerCase() === fromLower ? toKey : entry;
+        const ml = mapped.toLowerCase();
+        if (seen.has(ml)) continue;
+        seen.add(ml);
+        keys.push(mapped);
+      }
+      return { keys };
+    });
   },
   reset: () => set({ keys: [] }),
 }));
