@@ -14,7 +14,6 @@ import {
   Shield,
   ShieldOff,
   Download,
-  Lock,
   Server,
   KeyRound,
   Monitor,
@@ -26,7 +25,8 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { ThemeStudio } from '../components/ThemeStudio';
-import { importE2eKeyringFile, requestE2eKeyringExport } from '../lib/e2eKeyring';
+import { startLogExport, exportDownloadUrl } from '../lib/logExport';
+import { useMergeBuffersStore } from '../stores/mergeBuffers';
 import { ColorListEditor, SmartColorControl } from '../components/SmartColorControl';
 import { COLOR_VARS } from '../hooks/useTheme';
 import { useSettingsStore } from '../stores/settings';
@@ -47,7 +47,7 @@ import {
   getDefault,
 } from '../utils/settingsRegistry';
 import type { SettingOption, SettingValue } from '../shared/settingsRegistry';
-import { getServerUrl, setServerUrl } from '../api';
+import { getServerUrl, setServerUrl, api } from '../api';
 
 type SectionId =
   | string
@@ -76,7 +76,10 @@ export const SettingsView: React.FC = () => {
   const networks = useNetworksStore((s) => s.networks);
   const relayBotsByKey = useRelayBotsStore((s) => s.byKey);
   const exportJob = useDataExportStore((s) => s.job);
+  const logJob = useDataExportStore((s) => s.logJob);
   const importing = useDataExportStore((s) => s.importing);
+  const [logScope, setLogScope] = useState('all');
+  const [logError, setLogError] = useState('');
   const configChecked = useConfigStore((s) => s.checked);
   const linkPreviewsEnabled = useConfigStore((s) => s.features.linkPreviews);
 
@@ -130,6 +133,11 @@ export const SettingsView: React.FC = () => {
       .getState()
       .fetchPasswordStatus()
       .then((res) => setHasPassword(!!res))
+      .catch(() => {});
+    api<{ job?: any }>('/api/exports/logs/latest')
+      .then((res) => {
+        if (res?.job) useDataExportStore.getState().applyLogs(res.job);
+      })
       .catch(() => {});
     if (window.lurkerDesktop?.getConfig) {
       window.lurkerDesktop.getConfig().then((cfg) => {
@@ -566,52 +574,98 @@ export const SettingsView: React.FC = () => {
               </div>
 
               <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] p-4 space-y-3">
-                <div className="flex items-center gap-2 text-sm font-medium">
-                  <Lock className="w-4 h-4 text-[var(--accent)]" />
-                  <span>RPE2E Encryption Keyring</span>
-                </div>
+                <div className="text-sm font-medium">Chat Logs (.zip)</div>
                 <p className="text-xs text-[var(--text-secondary)]">
-                  Back up or restore a network’s RPE2E keyring (.json). Keep exported files private
-                  because they include your signing/encryption keys.
+                  Your history as plain text: a zip archive with one file per buffer. For a single buffer,
+                  type <code>/export</code> inside it.
                 </p>
-                {networks.length === 0 ? (
-                  <p className="text-xs text-[var(--text-muted)]">Add a network first.</p>
-                ) : (
-                  <div className="flex flex-wrap items-center gap-2">
-                    <select
-                      aria-label="Keyring network"
-                      value={relayNetId || networks[0].id}
-                      onChange={(e) => setRelayNetId(Number(e.target.value))}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs"
-                    >
-                      {networks.map((n) => (
-                        <option key={n.id} value={n.id}>
-                          {n.name}
-                        </option>
-                      ))}
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => requestE2eKeyringExport(relayNetId || networks[0].id)}
-                      className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white"
-                    >
-                      Export Keyring (.json)
-                    </button>
-                    <label className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs cursor-pointer hover:bg-[var(--bg-hover)]">
-                      <span>Import Keyring…</span>
-                      <input
-                        type="file"
-                        accept=".json,application/json"
-                        className="hidden"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          e.target.value = '';
-                          if (f) void importE2eKeyringFile(relayNetId || networks[0].id, f);
-                        }}
-                      />
-                    </label>
+                {logError && <p className="text-xs text-[var(--bad)]">{logError}</p>}
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Log export scope"
+                    value={logScope}
+                    disabled={logJob?.status === 'pending' || logJob?.status === 'running'}
+                    onChange={(e) => setLogScope(e.target.value)}
+                    className="rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="all">All networks</option>
+                    {networks.map((n) => (
+                      <option key={n.id} value={String(n.id)}>
+                        {n.name}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={logJob?.status === 'pending' || logJob?.status === 'running'}
+                    onClick={async () => {
+                      setLogError('');
+                      try {
+                        const res = await startLogExport(
+                          logScope === 'all'
+                            ? { scope: 'all' }
+                            : { scope: 'network', networkId: Number(logScope) },
+                        );
+                        if ('empty' in res) setLogError('Nothing to export.');
+                      } catch (err: any) {
+                        setLogError(err?.message || 'Failed to start logs export');
+                      }
+                    }}
+                    className="rounded-lg bg-[var(--accent)] px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
+                  >
+                    {logJob?.status === 'pending' || logJob?.status === 'running'
+                      ? 'Preparing Logs…'
+                      : 'Prepare Logs (.zip)'}
+                  </button>
+                </div>
+                {(logJob?.status === 'pending' || logJob?.status === 'running') && (
+                  <div className="text-xs text-[var(--text-secondary)]">
+                    Preparing {logJob.scopeLabel || 'logs'}…
+                    {(logJob.total ?? 0) > 0 && (
+                      <span>
+                        {' '}
+                        {(logJob.processed ?? 0).toLocaleString()} / {(logJob.total ?? 0).toLocaleString()} lines (
+                        {Math.min(100, Math.round(((logJob.processed ?? 0) / (logJob.total ?? 1)) * 100))}%)
+                      </span>
+                    )}
                   </div>
                 )}
+                {logJob?.status === 'done' && (
+                  <div className="text-xs text-[var(--text-secondary)] flex flex-wrap items-center gap-2">
+                    <span>
+                      Logs ready — {logJob.scopeLabel || 'logs'}
+                      {typeof logJob.byteSize === 'number' && logJob.byteSize > 0
+                        ? ` (${Math.max(1, Math.round(logJob.byteSize / 1024))} KB)`
+                        : ''}
+                    </span>
+                    <a
+                      href={logJob.downloadUrl || exportDownloadUrl(logJob.id)}
+                      className="text-[var(--accent)] underline font-medium"
+                    >
+                      Download .zip
+                    </a>
+                  </div>
+                )}
+                {logJob?.status === 'error' && (
+                  <div className="text-xs text-[var(--bad)]">
+                    Logs export failed: {logJob.error || 'unknown error'}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] p-4 space-y-3">
+                <div className="text-sm font-medium">Merge Buffers</div>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Move one buffer’s history into another (e.g. two DMs with the same person or a renamed channel).
+                  This cannot be undone. You can also run <code>/merge</code> inside a buffer.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => useMergeBuffersStore.getState().openPrompt()}
+                  className="rounded-lg border border-[var(--border)] px-3 py-1.5 text-xs font-medium hover:bg-[var(--bg-hover)]"
+                >
+                  Merge Buffers…
+                </button>
               </div>
             </div>
           )}

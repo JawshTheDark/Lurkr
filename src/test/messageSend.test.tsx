@@ -7,13 +7,11 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { MessageInput } from '../components/MessageInput';
-import { ThreadPanel } from '../components/ThreadPanel';
 import { useBuffersStore } from '../stores/buffers';
 import { useDraftStore } from '../stores/drafts';
 import { useNetworksStore } from '../stores/networks';
 import { useReactionsStore } from '../stores/reactions';
 import { useRecentBuffersStore } from '../stores/recentBuffers';
-import { useThreadsStore } from '../stores/threads';
 import { useToastsStore } from '../stores/toasts';
 import { bufferClosed, bufferRenamed } from '../lib/bufferLifecycle';
 import { registerSocketSenders, type AckResult } from '../services/socketBus';
@@ -56,7 +54,6 @@ describe('Message sending & wsHub wire protocol', () => {
     useRecentBuffersStore.getState().reset();
     useDraftStore.getState().reset();
     useToastsStore.setState({ items: [] });
-    useThreadsStore.getState().reset();
     useReactionsStore.getState().reset();
 
     useNetworksStore.setState({
@@ -164,54 +161,7 @@ describe('Message sending & wsHub wire protocol', () => {
     expect(useToastsStore.getState().items.some((t) => t.kind === 'error')).toBe(true);
   });
 
-  it('sends integer replyTo from ThreadPanel and emits valid draft / unreact frames', async () => {
-    useThreadsStore.setState({
-      view: {
-        networkId: 1,
-        target: '#lobby',
-        bufferId: 10,
-        rootMsgid: 'msgid-root-1',
-        root: {
-          id: 555,
-          networkId: 1,
-          target: '#lobby',
-          type: 'message',
-          nick: 'Alice',
-          text: 'Thread root',
-        },
-        replies: [],
-        loading: false,
-        truncated: false,
-        token: 1,
-        sinceId: 555,
-      },
-    });
-
-    root = createRoot(container);
-    act(() => {
-      root!.render(React.createElement(ThreadPanel, {}));
-    });
-
-    const textarea = container.querySelector('textarea')!;
-    act(() => {
-      setTextareaValue(textarea, 'Thread reply body');
-    });
-    await act(async () => {
-      textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-
-    expect(acked).toEqual([
-      {
-        type: 'send',
-        networkId: 1,
-        target: '#lobby',
-        text: 'Thread reply body',
-        replyTo: 555,
-      },
-    ]);
-
+  it('emits valid draft / unreact frames', async () => {
     // Verify drafts flush uses acked draft-set / draft-clear (2.7+) and unreact uses react + remove:true
     await act(async () => {
       useDraftStore.getState().setDraft(1, '#lobby', 'saved text');

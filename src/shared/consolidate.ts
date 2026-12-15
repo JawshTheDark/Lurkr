@@ -9,9 +9,10 @@
 // Algorithm:
 //   1. Walk a stream of message rows; group consecutive foldable events into a
 //      "run". Any other row (a real message, a kick, a topic, a divider)
-//      terminates it. A `mode` row folds when it is pure member-status churn
-//      and terminates the run otherwise — one ban or channel flag in the
-//      message and it stands alone (see foldsIntoRun / isChurnMode). Before
+//      terminates it. A `mode` row folds when it is nothing but member-status
+//      churn and user-limit changes, and terminates the run otherwise — one
+//      ban or other channel flag in the message and it stands alone (see
+//      foldsIntoRun / isFoldableMode). Before
 //      that, EVERY mode row broke the run, which is why a netsplit rejoin on an
 //      auto-op channel came out as summary, mode, summary, mode, summary.
 //   2. Inside a run, walk per nick and accumulate an action sequence:
@@ -36,12 +37,13 @@
 //   4. Mode rows are folded by a SECOND pass, keyed on (nick, letter) rather
 //      than on identity, since a mode change has no join/leave sequence and its
 //      target need never have joined inside the run. The run's last change to a
-//      pair wins and nothing is dropped — see modeGroups.
+//      pair wins and nothing is dropped — see modeGroups. A third pass keeps
+//      the run's last user limit — see limitGroup.
 //   5. A run of exactly one event is passed through unchanged (so a lone
 //      "Alice joined" still renders with the familiar --> styling, and a lone
 //      "+o alice" still renders as its narrated mode line).
 
-import { isChurnMode, modeLetter, type ModeChange } from './modes.js';
+import { isFoldableMode, isLimitChange, modeLetter, type ModeChange } from './modes.js';
 
 // ─── Types ─────────────────────────────────────────────────────────────────
 
@@ -77,9 +79,10 @@ type EventAction = 'J' | 'L' | 'R' | 'H';
  * How a run's net effect is classified.
  *
  * The first six are per-identity: one nick, one verdict, derived from its
- * join/leave/rename/rehost sequence. The last two are per-(nick, mode letter)
- * and come from a separate pass — see modeGroups for why they can't share the
- * identity chain.
+ * join/leave/rename/rehost sequence. The four `mode*` kinds are per-(nick,
+ * mode letter) and come from a separate pass — see modeGroups for why they
+ * can't share the identity chain. The two `limit*` kinds are about the channel
+ * and name nobody — see limitGroup.
  */
 export type ConsolidationKind =
   | 'joined'
@@ -91,7 +94,9 @@ export type ConsolidationKind =
   | 'modeGranted'
   | 'modeRevoked'
   | 'modeBriefly'
-  | 'modeRegranted';
+  | 'modeRegranted'
+  | 'limitSet'
+  | 'limitRemoved';
 
 /**
  * The kinds the per-identity walk can produce. Split out so the bucket record
@@ -100,7 +105,7 @@ export type ConsolidationKind =
  */
 type IdentityKind = Exclude<
   ConsolidationKind,
-  'modeGranted' | 'modeRevoked' | 'modeBriefly' | 'modeRegranted'
+  'modeGranted' | 'modeRevoked' | 'modeBriefly' | 'modeRegranted' | 'limitSet' | 'limitRemoved'
 >;
 
 /** A nick that joined / left / reconnected / rehosted within the run. */
@@ -126,6 +131,11 @@ export interface ConsolidationGroup {
    * left — so only the letter travels.
    */
   letter?: string;
+  /**
+   * For `limitSet` only: the limit the run ended on. Absent when the change
+   * carried no value. A limit group names nobody, so its `visible` is empty.
+   */
+  value?: string;
 }
 
 /** Synthetic row that replaces a run of consolidated presence-noise rows. */
@@ -137,12 +147,22 @@ export interface ConsolidationRow {
   firstId: number | string | null;
   lastId: number | string | null;
   key: string;
+  /** The rows the summary stands for, in order: what a reader expands it into. */
+  rows: readonly MessageStreamRow[];
+  /** Set when those rows follow the summary in the list (`isExpanded`). */
+  expanded?: true;
 }
 
 export interface ConsolidateOptions {
   enabled?: boolean;
   recentSpeakers?: Iterable<string> | null;
   maxNames?: number;
+  /**
+   * Whether the reader has opened this run (#1430). An open run keeps its
+   * summary and is followed by its own rows, so the summary reads as the
+   * heading of what it folded. Asked once per run of two or more.
+   */
+  isExpanded?: (rows: readonly MessageStreamRow[]) => boolean;
 }
 
 /** Mutable per-identity bookkeeping while walking a run. */
@@ -172,14 +192,15 @@ const CONSOLIDATABLE_TYPES: ReadonlySet<string> = new Set([
  * Whether a message can sit inside a consolidation run.
  *
  * Wider than CONSOLIDATABLE_TYPES, and deliberately a separate question. A
- * `mode` row folds when it is pure member-status churn, but it is NOT a member
+ * `mode` row folds when it is member-status churn or a user-limit change
+ * (isFoldableMode), but it is NOT a member
  * of that set — because that set also defines the `renderable` page unit
  * (shared/eventFilter.ts), and moving `mode` into it would change what a
  * `countBy:'renderable'` page contains for every client, shipped iOS builds
  * included.
  *
  * What folds and what counts are therefore two questions, and they must stay in
- * step: `countsTowardPage` subtracts churn modes under `renderable` for exactly
+ * step: `countsTowardPage` subtracts the same mode rows under `renderable` for exactly
  * this reason. Folding MORE than the unit counts is the harmful direction — the
  * page renders shorter than budgeted and the client re-fetches (#10). Folding
  * LESS is harmless: the page renders longer than asked, which is where a client
@@ -187,7 +208,7 @@ const CONSOLIDATABLE_TYPES: ReadonlySet<string> = new Set([
  */
 function foldsIntoRun(m: ConsolidatableMessage): boolean {
   if (CONSOLIDATABLE_TYPES.has(m.type)) return true;
-  return m.type === 'mode' && isChurnMode(m.modes);
+  return m.type === 'mode' && isFoldableMode(m.modes);
 }
 
 function classify(actions: readonly EventAction[]): IdentityKind {
@@ -260,7 +281,7 @@ interface ModeState {
  * The last two are the mode-side of `joinedAndLeft` and `reconnected`. Keeping
  * them means a cancelled pair is never silently dropped OR misreported as its
  * end state alone — which matters here more than for presence, because the
- * summary row has no expand affordance to recover the detail from.
+ * summary has to stand on its own: only some clients can open it (#1430).
  */
 function classifyMode(first: '+' | '-', last: '+' | '-'): ConsolidationKind {
   if (first === '+') return last === '+' ? 'modeGranted' : 'modeBriefly';
@@ -281,9 +302,9 @@ function classifyMode(first: '+' | '-', last: '+' | '-'): ConsolidationKind {
  * Each pair is classified by its first and last change (see classifyMode), so a
  * nick appears exactly once per letter and a cancelled pair reads "was briefly
  * opped" — the mode-side of `joinedAndLeft`, and the same vocabulary the
- * presence half already uses for the same shape. Nothing is ever dropped: the
- * summary row has no expand affordance, so a nick dropped here would be
- * information deleted with no way to get it back.
+ * presence half already uses for the same shape. Nothing is ever dropped: a
+ * client that cannot open the summary (#1430) has no other way to get a
+ * dropped nick back.
  *
  * Renames are NOT followed. The identity walk migrates a nick across an 'R'
  * action; this keys on the parameter as written, so alice→bob opped as bob is
@@ -299,8 +320,8 @@ function modeGroups(
   let seen = 0;
   for (const e of events) {
     for (const c of e.modes ?? []) {
-      // Only member-status changes fold. A run can only contain mode rows that
-      // passed isChurnMode, so this is a narrowing rather than a second filter.
+      // Member-status changes only: a limit change riding in the same run is
+      // limitGroup's.
       if (!c || c.kind !== 'prefix' || !c.param) continue;
       const letter = modeLetter(c.mode);
       if (!letter) continue;
@@ -347,6 +368,32 @@ function modeGroups(
   return groups;
 }
 
+/**
+ * The run's user limit, as one group: the last change wins (#1586).
+ *
+ * A limit bot resets `+l` on every join and part, so a busy run can carry
+ * dozens of these and only the value it ended on is news. Unlike a member's
+ * mode there is no "briefly" to report: the limit is a number the channel
+ * holds, not something given to someone, and the values it passed through on
+ * the way are what the reader opens the run for.
+ */
+function limitGroup(events: readonly ConsolidatableMessage[]): ConsolidationGroup | null {
+  let last: ModeChange | null = null;
+  for (const e of events) {
+    for (const c of e.modes ?? []) {
+      if (isLimitChange(c)) last = c;
+    }
+  }
+  if (!last) return null;
+  if (last.mode.startsWith('-')) return { kind: 'limitRemoved', visible: [], hidden: 0 };
+  return {
+    kind: 'limitSet',
+    visible: [],
+    hidden: 0,
+    ...(last.param ? { value: last.param } : {}),
+  };
+}
+
 function consolidateRun(
   events: readonly ConsolidatableMessage[],
   opts: RunOptions,
@@ -356,8 +403,8 @@ function consolidateRun(
     : null;
   const maxNames = Math.max(1, opts.maxNames || 5);
 
-  // The two passes read disjoint slices of the run: the identity walk below
-  // takes presence events, modeGroups takes the mode rows.
+  // The passes read disjoint slices of the run: the identity walk below takes
+  // presence events, modeGroups and limitGroup take the mode rows.
   const modeEvents = events.filter((e) => e.type === 'mode');
   const presenceEvents = modeEvents.length > 0 ? events.filter((e) => e.type !== 'mode') : events;
 
@@ -444,6 +491,9 @@ function consolidateRun(
   // Mode groups trail the presence ones: who is here reads first, what they
   // were given second.
   groups.push(...modeGroups(modeEvents, maxNames, speakersLc));
+  // The limit trails everything: it is about the channel, not about anyone.
+  const limit = limitGroup(modeEvents);
+  if (limit) groups.push(limit);
   return groups;
 }
 
@@ -482,6 +532,7 @@ export function consolidateRows<R extends MessageStreamRow>(
       run = [];
       return;
     }
+    const expanded = !!options.isExpanded?.(run);
     out.push({
       consolidation: true,
       groups,
@@ -490,7 +541,10 @@ export function consolidateRows<R extends MessageStreamRow>(
       firstId: events[0].id ?? null,
       lastId: events[events.length - 1].id ?? null,
       key: `cons:${run[0].key}-${run[run.length - 1].key}`,
+      rows: run,
+      ...(expanded ? { expanded } : {}),
     });
+    if (expanded) out.push(...run);
     run = [];
   };
 

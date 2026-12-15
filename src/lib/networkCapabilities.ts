@@ -156,6 +156,7 @@ export const DEFAULT_MODE_SPEC: ModeSpec = {
   prefix: DEFAULT_PREFIX.map((p) => ({ ...p })),
   maxModes: DEFAULT_MAX_MODES,
   topicLen: null,
+  statusmsg: '',
 };
 
 export function detectIrcdFromVersion(version: string): IrcdFamily {

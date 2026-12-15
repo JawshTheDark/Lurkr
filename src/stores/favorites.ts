@@ -5,11 +5,16 @@ import { create } from 'zustand';
 import { socketSend } from '../services/socketBus';
 import { idFor, useBuffersStore } from './buffers';
 import { isChannelTarget } from '../shared/channels';
+import { sameName } from '../utils/foldName';
 
 export interface FavoriteEntry {
   networkId: number;
   target: string;
   bufferId: number;
+}
+
+function isEntry(e: FavoriteEntry, networkId: number | string, target: string): boolean {
+  return Number(e.networkId) === Number(networkId) && sameName(networkId, e.target, target);
 }
 
 interface FavoritesState {
@@ -33,27 +38,22 @@ interface FavoritesState {
 
 export const useFavoritesStore = create<FavoritesState>((set, get) => ({
   entries: [],
-  isFavorite: (networkId, target) => {
-    const folded = target.toLowerCase();
-    return get().entries.some(
-      (e) => Number(e.networkId) === Number(networkId) && e.target.toLowerCase() === folded,
-    );
+  isFavorite: (networkId, target) => get().entries.some((e) => isEntry(e, networkId, target)),
+  favoriteKeys: () => {
+    const secs = get().sections();
+    return new Set([...secs.friends, ...secs.channels].map((e) => `${e.networkId}::${e.target}`));
   },
-  favoriteKeys: () =>
-    new Set(get().entries.map((e) => `${Number(e.networkId)}::${e.target.toLowerCase()}`)),
   sections: () => {
-    const buffers = Object.values(useBuffersStore.getState().buffers);
+    const findByTarget = useBuffersStore.getState().findByTarget;
     const friends: FavoriteEntry[] = [];
     const channels: FavoriteEntry[] = [];
     for (const e of get().entries) {
-      const folded = e.target.toLowerCase();
       const nid = Number(e.networkId);
-      const buf = buffers.find(
-        (b) => b.networkId === nid && b.target.toLowerCase() === folded,
-      );
+      const buf = findByTarget(nid, e.target);
       if (!buf) continue;
       if (buf.kind === 'server' || buf.kind === 'system') continue;
-      const resolved = buf.target === e.target && e.networkId === nid ? e : { ...e, networkId: nid, target: buf.target };
+      const resolved =
+        buf.target === e.target && e.networkId === nid ? e : { ...e, networkId: nid, target: buf.target };
       if (isChannelTarget(buf.target)) channels.push(resolved);
       else friends.push(resolved);
     }
@@ -88,29 +88,18 @@ export const useFavoritesStore = create<FavoritesState>((set, get) => ({
   },
   dropBuffer: (networkId, target) => {
     if (networkId == null) return;
-    const nid = Number(networkId);
-    const folded = target.toLowerCase();
     set((s) => ({
-      entries: s.entries.filter(
-        (e) => !(Number(e.networkId) === nid && e.target.toLowerCase() === folded),
-      ),
+      entries: s.entries.filter((e) => !isEntry(e, networkId, target)),
     }));
   },
   rekeyBuffer: (networkId, from, to) => {
     if (networkId == null) return;
     const nid = Number(networkId);
-    const folded = from.toLowerCase();
-    const toExists = get().isFavorite(nid, to);
+    const toExists = get().entries.some((e) => isEntry(e, nid, to) && !isEntry(e, nid, from));
     set((s) => ({
       entries: toExists
-        ? s.entries.filter(
-            (e) => !(Number(e.networkId) === nid && e.target.toLowerCase() === folded),
-          )
-        : s.entries.map((e) =>
-            Number(e.networkId) === nid && e.target.toLowerCase() === folded
-              ? { ...e, networkId: nid, target: to }
-              : e,
-          ),
+        ? s.entries.filter((e) => !isEntry(e, nid, from))
+        : s.entries.map((e) => (isEntry(e, nid, from) ? { ...e, networkId: nid, target: to } : e)),
     }));
   },
   reset: () => set({ entries: [] }),

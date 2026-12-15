@@ -4,6 +4,7 @@
 import { create } from 'zustand';
 import { socketSend } from '../services/socketBus';
 import { dccChatPeer } from '../shared/channels';
+import { foldName } from '../utils/foldName';
 
 export interface WhoisResult {
   networkId: number;
@@ -35,6 +36,8 @@ export interface WhoisResult {
   helpop?: string;
   bot?: string;
   special?: string[] | string;
+  other?: string[];
+  raw?: string[];
   error?: string;
   fetchedAt?: number;
   [key: string]: unknown;
@@ -71,7 +74,7 @@ const WHOIS_TIMEOUT_MS = 15_000;
 let whoisTimer: ReturnType<typeof setTimeout> | null = null;
 
 function cacheKey(networkId: number, nick: string): string {
-  return `${networkId}::${nick.toLowerCase()}`;
+  return `${networkId}::${foldName(networkId, (nick || '').toLowerCase())}`;
 }
 
 function clearWhoisTimer(): void {

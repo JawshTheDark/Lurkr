@@ -7,6 +7,7 @@ import { CANONICAL_ORDER } from '../shared/ignoreLevels';
 import { durationToExpiry, type IgnorePatternKind } from '../shared/parseIgnore';
 import { type IgnoreEntryWithNetwork, useIgnoresStore } from '../stores/ignores';
 import { useNetworksStore } from '../stores/networks';
+import { userDateTime } from '../utils/userClock';
 
 interface IgnoreRulesPanelProps {
   defaultNetworkId?: number | null;
@@ -15,10 +16,10 @@ interface IgnoreRulesPanelProps {
 
 const MAX_PATTERN_LENGTH = 512;
 
-// All concrete + mute modifier levels except ALL, never-surfaced CTCPS, and
-// NOHIGHLIGHT (which has its own dedicated modifier checkbox).
+// All concrete + mute modifier levels except ALL and NOHIGHLIGHT
+// (NOHIGHLIGHT has its own dedicated modifier checkbox).
 const GRANULAR_LEVELS = CANONICAL_ORDER.filter(
-  (l) => l !== 'ALL' && l !== 'CTCPS' && l !== 'NOHIGHLIGHT',
+  (l) => l !== 'ALL' && l !== 'NOHIGHLIGHT',
 );
 
 export const IgnoreRulesPanel: React.FC<IgnoreRulesPanelProps> = ({
@@ -370,7 +371,7 @@ export const IgnoreRulesPanel: React.FC<IgnoreRulesPanelProps> = ({
             details.push(r.patternKind === 'regex' ? `/${r.pattern}/` : `"${r.pattern}"`);
           }
           if (r.isExcept) details.push('except');
-          if (r.expiresAt) details.push(`expires ${new Date(r.expiresAt).toLocaleString()}`);
+          if (r.expiresAt) details.push(`expires ${userDateTime(r.expiresAt) || r.expiresAt}`);
           return (
             <div
               key={`${r.networkId ?? 'g'}-${r.id}`}

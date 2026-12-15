@@ -43,7 +43,7 @@ describe('Upstream snapshot, favorites-changed & sidebar sync', () => {
     document.body.appendChild(container);
     useConfigStore.setState({
       checked: true,
-      features: { linkPreviews: false, bouncer: true, dcc: false },
+      features: { linkPreviews: false, bouncer: true, dcc: false, markup: false },
     });
     useNetworksStore.setState({
       networks: [

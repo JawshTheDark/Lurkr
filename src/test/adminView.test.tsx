@@ -31,7 +31,7 @@ describe('AdminView & useAdminStore', () => {
     useAdminStore.getState().reset();
     useConfigStore.setState({
       edition: 'standalone',
-      features: { linkPreviews: true, bouncer: true, dcc: true },
+      features: { linkPreviews: true, bouncer: true, dcc: true, markup: false },
       checked: true,
     });
     useAuthStore.setState({

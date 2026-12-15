@@ -6,6 +6,7 @@ import { parseIrcFormatting } from './nickColor';
 export const IRC_BOLD = '\x02';
 export const IRC_COLOR = '\x03';
 export const IRC_RESET = '\x0f';
+export const IRC_MONO = '\x11';
 export const IRC_REVERSE = '\x16';
 export const IRC_ITALIC = '\x1d';
 export const IRC_STRIKE = '\x1e';

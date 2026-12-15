@@ -27,8 +27,22 @@ import { useSettingsStore } from '../stores/settings';
 import { useToastsStore } from '../stores/toasts';
 import { useDesktopUiStore } from '../stores/desktopUi';
 import { useAliasesStore } from '../stores/aliases';
+import { useCategoriesStore } from '../stores/categories';
+import { useThemesStore } from '../stores/themes';
 import { socketSend, socketSendWithAck } from '../services/socketBus';
-import { dispatchSlashCommand, SLASH_COMMANDS } from '../lib/commands/dispatch';
+import { askedChatPayload, dispatchSlashCommand, pushLocalInfo, SLASH_COMMANDS } from '../lib/commands/dispatch';
+import { withoutFishKey } from '../lib/commands/fish';
+import {
+  autoMarkupLevel,
+  markupLiterals,
+  outgoingMarkup,
+} from '../shared/formatMarkup';
+import {
+  THEME_FILE_MAX_BYTES,
+  droppedSettingsNote,
+  themeNameFromFileName,
+} from '../shared/themeFile';
+import { formatShortcut, type FormatStyle } from '../utils/formatShortcut';
 import {
   commandHasRequiredArgs,
   usageHint,
@@ -56,6 +70,7 @@ import {
   IRC_ITALIC,
   IRC_UNDERLINE,
   IRC_STRIKE,
+  IRC_MONO,
   IRC_REVERSE,
   IRC_COLOR,
   IRC_RESET,
@@ -64,18 +79,15 @@ import {
   hasIrcFormatting,
   stripIrcFormatting,
 } from '../utils/mircFormat';
-import { applySpoilerMarkup } from '../utils/spoilerMarkup';
 import { LongMessageUploadModal } from './LongMessageUploadModal';
 import { TypingIndicator } from './TypingIndicator';
 import { MircFormatPopover } from './MircFormatPopover';
 import { LinkedText } from './LinkedText';
 
 interface MessageInputProps {
-  networkId: number;
+  networkId: number | null;
   target: string;
   replyKey?: string;
-  threadRootMsgid?: string;
-  threadRootMessageId?: number | null;
   placeholder?: string;
   onOpenUploadsModal?: () => void;
   onSent?: () => void;
@@ -116,21 +128,24 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   networkId,
   target,
   replyKey: replyKeyProp,
-  threadRootMsgid,
-  threadRootMessageId,
   placeholder,
   onOpenUploadsModal,
   onSent,
   autoFocus,
 }) => {
   const bKey = bufferKey(networkId, target);
+  const draftNetId: string | number = networkId ?? 'app';
   const replyKey = replyKeyProp ?? bKey;
-  const isServerBuffer = target.startsWith(':server:');
+  const isServerBuffer = target.startsWith(':server:') || target.startsWith(':');
 
   const buffer = useBuffersStore((s) => s.buffers[bKey]);
-  const network = useNetworksStore((s) => s.networks.find((n) => n.id === networkId));
-  const netState = useNetworksStore((s) => s.states[networkId]);
-  const serverProfile = useNetworksStore((s) => s.profiles[networkId]);
+  const network = useNetworksStore((s) =>
+    networkId != null ? s.networks.find((n) => n.id === networkId) : undefined,
+  );
+  const netState = useNetworksStore((s) => (networkId != null ? s.states[networkId] : undefined));
+  const serverProfile = useNetworksStore((s) =>
+    networkId != null ? s.profiles[networkId] : undefined,
+  );
   const reply = useDraftStore((s) => (replyKey ? (s.replies[replyKey] ?? null) : null));
   const draft = useDraftStore((s) => s.drafts[bKey] ?? '');
 
@@ -150,7 +165,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   const isMemberIgnored = useIgnoresStore((s) => s.isMemberIgnored);
   const isIgnored = useCallback(
     (nick: string, userhost?: string | null) =>
-      isMemberIgnored(networkId, target, { nick, userhost }),
+      networkId != null && isMemberIgnored(networkId, target, { nick, userhost }),
     [isMemberIgnored, networkId, target],
   );
   const recentRank = useRecentBuffersStore((s) => s.rank);
@@ -211,6 +226,8 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const themeImportInputRef = useRef<HTMLInputElement>(null);
+  const themeImportTargetRef = useRef<{ networkId: number | null; target: string } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const attachBtnRef = useRef<HTMLButtonElement>(null);
   const formatRef = useRef<HTMLDivElement>(null);
@@ -248,14 +265,14 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
   // Sync draft when switching buffers
   useEffect(() => {
-    const initial = threadRootMsgid ? '' : useDraftStore.getState().forBuffer(networkId, target);
+    const initial = useDraftStore.getState().forBuffer(draftNetId, target);
     textRef.current = initial;
     setText(initial);
     setCaretPos(initial.length);
     setUsageDismissedFor(null);
     tabStateRef.current = null;
     historyIdxRef.current = -1;
-  }, [networkId, target, threadRootMsgid]);
+  }, [draftNetId, target]);
 
   // Auto-focus on mount or buffer change if requested
   useEffect(() => {
@@ -350,9 +367,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       if (!opts?.preserveTabState) {
         tabStateRef.current = null;
       }
-      if (!threadRootMsgid) {
-        useDraftStore.getState().setDraft(networkId, target, next);
-      }
+      useDraftStore.getState().setDraft(draftNetId, target, withoutFishKey(next));
       if (opts?.suppressTyping) {
         clearTypingTimer();
         return;
@@ -396,12 +411,11 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         }
       }, 4500);
     },
-    [isServerBuffer, networkId, target, threadRootMsgid, netState?.state, clearTypingTimer, emitTypingDoneIfActive],
+    [isServerBuffer, networkId, target, netState?.state, clearTypingTimer, emitTypingDoneIfActive],
   );
 
   // Register insert URL callback for uploads
   useEffect(() => {
-    if (threadRootMsgid) return; // main composer registers; thread panel handles its own or shares
     const unsub = onInsertUrl((url: string) => {
       const el = textareaRef.current;
       const cur = textRef.current;
@@ -411,7 +425,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       updateText(next.text, { caret: next.caret, syncCaret: true, focus: true });
     });
     return unsub;
-  }, [threadRootMsgid, updateText]);
+  }, [updateText]);
 
   const availableSlashCommands = useMemo(() => {
     const ownNick = netState?.nick || network?.nick || '';
@@ -573,29 +587,50 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
       // Slash commands
       if (trimmed.startsWith('/') && !trimmed.startsWith('//')) {
-        useInputHistoryStore.getState().add(networkId, target, { text: trimmed });
+        const sanitized = withoutFishKey(trimmed);
+        useInputHistoryStore.getState().add(draftNetId, target, { text: sanitized });
         historyIdxRef.current = -1;
         updateText('');
-        await dispatchSlashCommand(trimmed, networkId, target);
+        const cmdWord = trimmed.slice(1).split(/\s/, 1)[0].toLowerCase();
+        const activeReply = reply;
+        if (activeReply && ['me', 'action', 'say', 'format', 'f', 'plain', 'shrug'].includes(cmdWord)) {
+          useDraftStore.getState().flush(draftNetId, target);
+          useRepliesStore.getState().cancel(replyKey);
+        }
+        await dispatchSlashCommand(trimmed, networkId, target, activeReply?.messageId);
         onSent?.();
         return;
       }
 
       const body = trimmed.startsWith('//') ? trimmed.slice(1) : raw.replace(/\s+$/, '');
-      if (isServerBuffer) {
+      if (isServerBuffer || networkId == null) {
         useToastsStore
           .getState()
-          .push('Cannot send plain messages to a server log — type a /command or switch to a channel/DM.', 'error');
+          .push(
+            target === ':system:'
+              ? 'Type a /command here (plain messages require a channel or DM).'
+              : 'Cannot send plain messages to a server log — type a /command or switch to a channel/DM.',
+            'error',
+          );
         return;
       }
+
+      const markupLevel = autoMarkupLevel(
+        useSettingsStore.getState().effective('input.auto_format'),
+      );
+      const literals =
+        markupLevel === 'spoiler'
+          ? []
+          : markupLiterals((buffer?.members ?? []).map((m) => m.nick));
+      const measured = outgoingMarkup(body, markupLevel, literals);
 
       const budget = textBudgetFor(
         { nick: netState?.nick || network?.nick, userhostBytes: null },
         target,
         false,
       );
-      const lines = chunkCountForSay(body, budget);
-      const bytes = byteLen(body);
+      const lines = chunkCountForSay(measured, budget);
+      const bytes = byteLen(measured);
 
       if (!skipLengthGate && canUpload && (lines > 4 || bytes > 1500)) {
         setPendingLongText(body);
@@ -606,17 +641,12 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       useInputHistoryStore.getState().add(networkId, target, { text: body, reply });
       historyIdxRef.current = -1;
       const activeReply = reply;
-      const rawReplyTo =
-        typeof threadRootMessageId === 'number' && Number.isInteger(threadRootMessageId)
-          ? threadRootMessageId
-          : activeReply?.messageId;
+      const rawReplyTo = activeReply?.messageId;
       const numericReplyTo =
         typeof rawReplyTo === 'number' && Number.isInteger(rawReplyTo) ? rawReplyTo : undefined;
 
       updateText('', { suppressTyping: true });
-      if (!threadRootMsgid) {
-        useDraftStore.getState().flush(networkId, target);
-      }
+      useDraftStore.getState().flush(networkId, target);
       if (activeReply) {
         useRepliesStore.getState().cancel(replyKey);
       }
@@ -625,7 +655,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         type: 'send',
         networkId,
         target,
-        text: body,
+        ...askedChatPayload(networkId, target, body),
         ...(numericReplyTo !== undefined ? { replyTo: numericReplyTo } : {}),
       });
 
@@ -656,10 +686,9 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       netState?.nick,
       network?.nick,
       canUpload,
+      buffer?.members,
       reply,
       replyKey,
-      threadRootMsgid,
-      threadRootMessageId,
       updateText,
       clearTypingTimer,
       onSent,
@@ -839,18 +868,29 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   );
 
   const pendingComposeInsert = useDesktopUiStore((s) => s.pendingComposeInsert);
+  const pendingThemeImport = useDesktopUiStore((s) => s.pendingThemeImport);
   const pasteImageNonce = useDesktopUiStore((s) => s.pasteImageNonce);
   const handledPasteNonceRef = useRef<number>(pasteImageNonce);
 
   useEffect(() => {
-    if (threadRootMsgid || !pendingComposeInsert) return;
+    if (!pendingComposeInsert) return;
     const { text: inserted, nonce } = pendingComposeInsert;
     useDesktopUiStore.getState().consumeComposeInsert(nonce);
     updateText(inserted, { caret: inserted.length, syncCaret: true, focus: true });
-  }, [pendingComposeInsert, threadRootMsgid, updateText]);
+  }, [pendingComposeInsert, updateText]);
 
   useEffect(() => {
-    if (threadRootMsgid || pasteImageNonce <= handledPasteNonceRef.current) return;
+    if (!pendingThemeImport) return;
+    themeImportTargetRef.current = {
+      networkId: pendingThemeImport.networkId,
+      target: pendingThemeImport.target,
+    };
+    useDesktopUiStore.getState().consumeThemeImport(pendingThemeImport.nonce);
+    themeImportInputRef.current?.click();
+  }, [pendingThemeImport]);
+
+  useEffect(() => {
+    if (pasteImageNonce <= handledPasteNonceRef.current) return;
     handledPasteNonceRef.current = pasteImageNonce;
     const readClipImg = window.lurkerDesktop?.readClipboardImage;
     if (!readClipImg || isPaused) return;
@@ -866,7 +906,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       });
       await handleFiles([file]);
     })();
-  }, [pasteImageNonce, threadRootMsgid, isPaused, handleFiles]);
+  }, [pasteImageNonce, isPaused, handleFiles]);
 
   const handlePaste = useCallback(
     (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -1005,7 +1045,24 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         const selfNick = netState?.nick || network?.nick || '';
 
         let candidates: string[] = [];
-        if (token.startsWith('#')) {
+        if (/^\/(?:category|cat)\s+/i.test(before) && !token.startsWith('#')) {
+          const bare = token.replace(/^["']/, '').toLowerCase();
+          candidates = useCategoriesStore
+            .getState()
+            .categories.filter((c) => c.name.toLowerCase().startsWith(bare))
+            .map((c) =>
+              /[\s"'\\]/.test(c.name) ? `"${c.name.replace(/(["\\])/g, '\\$1')}"` : c.name,
+            );
+        }
+        if (candidates.length === 0 && /^\/theme\s+(?:apply|switch|load|delete|del|remove|rm|export)\s+/i.test(before)) {
+          const bare = token.replace(/^["']/, '').toLowerCase();
+          candidates = useThemesStore
+            .getState()
+            .all()
+            .filter((t) => t.name.toLowerCase().startsWith(bare))
+            .map((t) => (/[\s"']/.test(t.name) ? `"${t.name}"` : t.name));
+        }
+        if (candidates.length === 0 && token.startsWith('#')) {
           const currentChannelTarget =
             buffer?.kind === 'channel'
               ? buffer.target
@@ -1059,6 +1116,9 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       // mIRC text formatting & color picker shortcuts
       const mod = e.ctrlKey || e.metaKey;
       const lowerKey = e.key.toLowerCase();
+      const isMac =
+        typeof navigator !== 'undefined' &&
+        /Mac|iPhone|iPod|iPad/i.test(navigator.platform || navigator.userAgent || '');
       if (
         !e.altKey &&
         lowerKey === 'k' &&
@@ -1069,39 +1129,25 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         setFormatOpen((prev) => !prev);
         return;
       }
-      if (mod && !e.altKey && !e.shiftKey) {
-        if (lowerKey === 'b') {
-          e.preventDefault();
-          insertMircFormatting(IRC_BOLD);
-          return;
-        }
-        if (lowerKey === 'i') {
-          e.preventDefault();
-          insertMircFormatting(IRC_ITALIC);
-          return;
-        }
-        if (lowerKey === 'u') {
-          e.preventDefault();
-          insertMircFormatting(IRC_UNDERLINE);
-          return;
-        }
+      const shortcutStyle = formatShortcut(e, isMac);
+      if (shortcutStyle) {
+        e.preventDefault();
+        e.stopPropagation();
+        const STYLE_CODE: Record<FormatStyle, string> = {
+          bold: IRC_BOLD,
+          italic: IRC_ITALIC,
+          underline: IRC_UNDERLINE,
+          strike: IRC_STRIKE,
+          monospace: IRC_MONO,
+          reverse: IRC_REVERSE,
+        };
+        insertMircFormatting(STYLE_CODE[shortcutStyle]);
+        return;
       }
-      if (mod && e.shiftKey && !e.altKey) {
-        if (lowerKey === 's') {
-          e.preventDefault();
-          insertMircFormatting(IRC_STRIKE);
-          return;
-        }
-        if (lowerKey === 'r') {
-          e.preventDefault();
-          insertMircFormatting(IRC_REVERSE);
-          return;
-        }
-        if (lowerKey === 'o') {
-          e.preventDefault();
-          insertMircFormatting(IRC_RESET, '');
-          return;
-        }
+      if (mod && e.shiftKey && !e.altKey && lowerKey === 'o') {
+        e.preventDefault();
+        insertMircFormatting(IRC_RESET, '');
+        return;
       }
       if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && lowerKey === 'o') {
         e.preventDefault();
@@ -1136,7 +1182,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
 
       // History recall (ArrowUp/ArrowDown when single line / at edge)
       if (e.key === 'ArrowUp' && !text.includes('\n')) {
-        const entries = useInputHistoryStore.getState().forBuffer(networkId, target);
+        const entries = useInputHistoryStore.getState().forBuffer(draftNetId, target);
         if (entries.length > 0) {
           const nextIdx =
             historyIdxRef.current === -1
@@ -1149,7 +1195,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         return;
       }
       if (e.key === 'ArrowDown' && !text.includes('\n')) {
-        const entries = useInputHistoryStore.getState().forBuffer(networkId, target);
+        const entries = useInputHistoryStore.getState().forBuffer(draftNetId, target);
         if (historyIdxRef.current !== -1) {
           e.preventDefault();
           if (historyIdxRef.current >= entries.length - 1) {
@@ -1179,7 +1225,6 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       suggestIdx,
       applySuggestion,
       text,
-      threadRootMsgid,
       networkId,
       target,
       recentRank,
@@ -1217,6 +1262,18 @@ export const MessageInput: React.FC<MessageInputProps> = ({
     [emojiTable, updateText],
   );
 
+  const autoFormatSetting = useSettingsStore((s) => s.values['input.auto_format']);
+  const chatPreview = useMemo(() => {
+    const level = autoMarkupLevel(
+      autoFormatSetting ?? useSettingsStore.getState().effective('input.auto_format'),
+    );
+    const literals =
+      level === 'spoiler'
+        ? []
+        : markupLiterals((buffer?.members ?? []).map((m) => m.nick));
+    return outgoingMarkup(text, level, literals);
+  }, [text, autoFormatSetting, buffer?.members]);
+
   const estimatedLines = useMemo(() => {
     if (!text.trim() || text.startsWith('/')) return 1;
     const budget = textBudgetFor(
@@ -1224,12 +1281,12 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       target,
       false,
     );
-    return chunkCountForSay(text, budget);
-  }, [text, netState?.nick, network?.nick, target]);
+    return chunkCountForSay(chatPreview, budget);
+  }, [text, chatPreview, netState?.nick, network?.nick, target]);
 
   return (
     <div
-      className={`relative border-t border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2 ${
+      className={`relative border-t border-[var(--border)] bg-[var(--composer-bg)] px-3 py-2 ${
         dragOver ? 'ring-2 ring-inset ring-[var(--accent)] bg-[var(--accent)]/5' : ''
       }`}
       onDragOver={(e) => {
@@ -1248,12 +1305,12 @@ export const MessageInput: React.FC<MessageInputProps> = ({
       }}
     >
       {/* Incoming typing indicator */}
-      {!threadRootMsgid && !isServerBuffer && (
+      {!isServerBuffer && networkId != null && (
         <TypingIndicator networkId={networkId} target={target} />
       )}
 
       {/* Reply Banner */}
-      {reply && !threadRootMsgid && (
+      {reply && (
         <div className="mb-1.5 flex items-center justify-between gap-2 rounded bg-[var(--bg-secondary)] px-2.5 py-1 text-xs border-l-2 border-[var(--accent)]">
           <div className="flex items-center gap-1.5 min-w-0 truncate text-[var(--text-secondary)]">
             <CornerUpLeft className="w-3.5 h-3.5 shrink-0 text-[var(--accent)]" />
@@ -1551,7 +1608,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               Preview
             </span>
             <div className="min-w-0 truncate text-sm text-[var(--text-primary)]">
-              <LinkedText text={applySpoilerMarkup(text)} networkId={networkId} />
+              <LinkedText text={chatPreview} networkId={networkId} />
             </div>
           </div>
           <button
@@ -1591,6 +1648,43 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               handleFiles(e.target.files);
               e.target.value = '';
             }
+          }}
+        />
+        <input
+          ref={themeImportInputRef}
+          type="file"
+          data-testid="theme-import-input"
+          accept=".json,application/json"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            const replyTarget = themeImportTargetRef.current;
+            themeImportTargetRef.current = null;
+            if (!file || !replyTarget) return;
+            void (async () => {
+              try {
+                if (file.size > THEME_FILE_MAX_BYTES) {
+                  throw new Error('That file is too large to be a theme');
+                }
+                const { theme, dropped } = await useThemesStore
+                  .getState()
+                  .importTheme(await file.text(), themeNameFromFileName(file.name));
+                pushLocalInfo(
+                  replyTarget.networkId,
+                  replyTarget.target,
+                  `Imported theme ${theme.name}. /theme apply ${theme.name} to use it.${
+                    dropped.length ? ` (${droppedSettingsNote(dropped.length)})` : ''
+                  }`,
+                );
+              } catch (err: any) {
+                pushLocalInfo(
+                  replyTarget.networkId,
+                  replyTarget.target,
+                  `/theme import: ${err?.message || 'failed'}`,
+                );
+              }
+            })();
           }}
         />
 
@@ -1677,7 +1771,7 @@ export const MessageInput: React.FC<MessageInputProps> = ({
               padding: '7px 12px',
               lineHeight: '20px',
             }}
-            className="block w-full resize-none rounded-lg border border-[var(--border)] bg-[var(--bg-secondary)] px-3 py-[7px] text-sm leading-5 text-[var(--text-primary)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
+            className="block w-full resize-none rounded-lg border border-[var(--border)] bg-[var(--composer-bg)] px-3 py-[7px] text-sm leading-5 text-[var(--composer-fg)] placeholder-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none disabled:opacity-50"
           />
           {estimatedLines > 1 && (
             <span className="absolute right-2 bottom-1.5 text-[10px] text-[var(--text-muted)] pointer-events-none">

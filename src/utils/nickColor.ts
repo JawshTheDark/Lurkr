@@ -3,6 +3,12 @@
 
 import { createUrlRegex } from '../shared/urlPattern.js';
 import { shortcodeScanRegex } from './emojiShortcodes.js';
+import {
+  hidesText,
+  parseIrcFormatting,
+  type IrcColor,
+  type IrcRun,
+} from '../shared/ircFormatting.js';
 
 // Deterministic nick coloring. Mirrors weechat's gui_nick_find_color:
 // trim stop chars, lowercase, hash, modulo a palette.
@@ -408,10 +414,6 @@ export function mircColor(
   return MIRC_EXTENDED_COLORS[index - 16] ?? null;
 }
 
-// A colour a formatting code named: a mIRC slot from \x03, or a '#rrggbb' from
-// \x04 truecolour (#558). A truecolour value is literal, like every slot.
-export type IrcColor = number | string;
-
 // The CSS colour for an IrcColor, or null for a slot the palette can't paint.
 export function ircColor(
   color: IrcColor,
@@ -420,157 +422,9 @@ export function ircColor(
   return typeof color === 'string' ? color : mircColor(color, palette);
 }
 
-// Whether a run's text is invisible: foreground and background the same
-// colour, which is the IRC spoiler convention (and how ASCII art fills a
-// block). The renderer draws it as a click-to-reveal box, and link previews
-// skip its URLs, so both ask here.
-// ⚠ The colour has to be one we can paint (0–98 or #rrggbb). 99 is mIRC's
-// "default", a common way to write a run and what applySpoilerMarkup emits to
-// close a spoiler before a digit: without this check that close would turn the
-// whole rest of the line into a spoiler box.
-export function hidesText(fg: IrcColor | null, bg: IrcColor | null): boolean {
-  if (fg == null || fg !== bg) return false;
-  return typeof fg === 'string' || (fg >= 0 && fg <= 98);
-}
-
-export interface IrcRun {
-  text: string;
-  bold: boolean;
-  italic: boolean;
-  underline: boolean;
-  strike: boolean;
-  mono: boolean;
-  // \x16: the renderer swaps fg and bg (#558). Kept as a flag rather than
-  // applied here, because an unset side swaps with the theme's own colour,
-  // which only the renderer knows.
-  reverse: boolean;
-  fg: IrcColor | null;
-  bg: IrcColor | null;
-}
-
-// Walk the IRC formatting state machine and emit runs of text, each tagged
-// with the formatting attrs in effect when that text was emitted. Codes:
-//   \x02 bold, \x1D italic, \x1F underline, \x1E strike  — toggles
-//   \x16 reverse                                         — toggle
-//   \x11 monospace                                       — toggle
-//   \x0F                                                 — reset all
-//   \x03[FG[,BG]] mIRC colour                            — FG and BG kept
-//   \x04[hex6[,hex6]] truecolour                         — FG and BG kept
-export function parseIrcFormatting(text: string): IrcRun[] {
-  const runs: IrcRun[] = [];
-  let bold = false,
-    italic = false,
-    underline = false,
-    strike = false,
-    mono = false,
-    reverse = false;
-  let fg: IrcColor | null = null;
-  let bg: IrcColor | null = null;
-  let buf = '';
-  const flush = (): void => {
-    if (!buf) return;
-    runs.push({ text: buf, bold, italic, underline, strike, mono, reverse, fg, bg });
-    buf = '';
-  };
-  let i = 0;
-  while (i < text.length) {
-    const code = text.charCodeAt(i);
-    if (code === 0x02) {
-      flush();
-      bold = !bold;
-      i++;
-      continue;
-    }
-    if (code === 0x1d) {
-      flush();
-      italic = !italic;
-      i++;
-      continue;
-    }
-    if (code === 0x1f) {
-      flush();
-      underline = !underline;
-      i++;
-      continue;
-    }
-    if (code === 0x1e) {
-      flush();
-      strike = !strike;
-      i++;
-      continue;
-    }
-    if (code === 0x16) {
-      flush();
-      reverse = !reverse;
-      i++;
-      continue;
-    }
-    if (code === 0x11) {
-      flush();
-      mono = !mono;
-      i++;
-      continue;
-    }
-    if (code === 0x0f) {
-      flush();
-      bold = italic = underline = strike = mono = reverse = false;
-      fg = null;
-      bg = null;
-      i++;
-      continue;
-    }
-    if (code === 0x03) {
-      flush();
-      i++;
-      let digits = '';
-      while (digits.length < 2 && i < text.length && text[i] >= '0' && text[i] <= '9') {
-        digits += text[i++];
-      }
-      if (digits === '') {
-        // A bare \x03 closes the colour run — resets both fg and bg.
-        fg = null;
-        bg = null;
-      } else {
-        fg = parseInt(digits, 10);
-        if (text[i] === ',' && text[i + 1] >= '0' && text[i + 1] <= '9') {
-          i++;
-          let bgDigits = '';
-          while (bgDigits.length < 2 && i < text.length && text[i] >= '0' && text[i] <= '9') {
-            bgDigits += text[i++];
-          }
-          bg = parseInt(bgDigits, 10);
-        }
-        // A foreground with no trailing background leaves bg as-is, per the
-        // modern IRC formatting spec — \x0304 recolours text but keeps
-        // whatever background was already in effect.
-      }
-      continue;
-    }
-    if (code === 0x04) {
-      flush();
-      i++;
-      const hex = /^[0-9A-Fa-f]{6}/.exec(text.slice(i));
-      if (hex) {
-        fg = `#${hex[0].toLowerCase()}`;
-        i += 6;
-        const bgHex = text[i] === ',' ? /^[0-9A-Fa-f]{6}/.exec(text.slice(i + 1)) : null;
-        if (bgHex) {
-          bg = `#${bgHex[0].toLowerCase()}`;
-          i += 7;
-        }
-        // As with \x03, a foreground alone keeps the background in effect.
-      } else {
-        // A bare \x04 closes the colour run, like a bare \x03.
-        fg = null;
-        bg = null;
-      }
-      continue;
-    }
-    buf += text[i++];
-  }
-  flush();
-  return runs;
-}
+export { hidesText, parseIrcFormatting };
+export type { IrcColor, IrcRun };
+export const MONOSPACE_RUN_FONT = 'var(--monospace-run)';
 
 export interface TextSegmentStyle {
   color?: string;
@@ -579,6 +433,7 @@ export interface TextSegmentStyle {
   padding?: string;
   fontWeight?: string;
   fontStyle?: string;
+  fontFamily?: string;
   textDecoration?: string;
 }
 
@@ -591,13 +446,14 @@ export interface RenderSegment {
   italic?: boolean;
   underline?: boolean;
   strike?: boolean;
+  monospace?: boolean;
   mono?: boolean;
   reverse?: boolean;
   fg?: IrcColor | null;
   bg?: IrcColor | null;
   // A run whose fg and bg are the same colour: invisible text the renderer
   // shows as a click-to-reveal spoiler. Carries no fg/bg — SpoilerText draws
-  // its own box — but keeps any bold/italic/underline/strike for the reveal.
+  // its own box — but keeps any bold/italic/underline/strike/monospace for the reveal.
   spoiler?: boolean;
   // An IRC channel name (#/&-prefixed). `text` holds the same string; the
   // renderer turns it into a clickable join/switch affordance when it has a
@@ -639,6 +495,7 @@ export function segmentInlineStyle(
   }
   if (seg.bold) style.fontWeight = 'bold';
   if (seg.italic) style.fontStyle = 'italic';
+  if (seg.monospace || seg.mono) style.fontFamily = MONOSPACE_RUN_FONT;
   const decos: string[] = [];
   if (seg.underline) decos.push('underline');
   if (seg.strike) decos.push('line-through');
@@ -656,7 +513,9 @@ export function segmentHasStyle(seg: RenderSegment): boolean {
     seg.bold ||
     seg.italic ||
     seg.underline ||
-    seg.strike
+    seg.strike ||
+    seg.monospace ||
+    seg.mono
   );
 }
 
@@ -749,7 +608,10 @@ export function splitTextByTokens(
     if (run.italic) fmt.italic = true;
     if (run.underline) fmt.underline = true;
     if (run.strike) fmt.strike = true;
-    if (run.mono) fmt.mono = true;
+    if (run.monospace) {
+      fmt.monospace = true;
+      fmt.mono = true;
+    }
     // A run whose foreground and background are the same colour is invisible
     // text — the IRC spoiler convention (see hidesText). Emit it as one opaque
     // segment and skip URL / nick splitting: a linked URL or a coloured nick
@@ -783,7 +645,10 @@ export function formattingSegments(text: string): RenderSegment[] {
     if (run.italic) seg.italic = true;
     if (run.underline) seg.underline = true;
     if (run.strike) seg.strike = true;
-    if (run.mono) seg.mono = true;
+    if (run.monospace) {
+      seg.monospace = true;
+      seg.mono = true;
+    }
     if (run.reverse) seg.reverse = true;
     if (run.fg != null) seg.fg = run.fg;
     if (run.bg != null) seg.bg = run.bg;

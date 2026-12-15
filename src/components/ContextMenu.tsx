@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { ChevronRight } from 'lucide-react';
+import { Check, ChevronRight } from 'lucide-react';
 
 export interface ContextMenuItem {
   label?: string;
+  checked?: boolean;
   danger?: boolean;
   disabled?: boolean;
   divider?: boolean;
@@ -22,7 +23,7 @@ interface ContextMenuProps {
 }
 
 const MENU_PANEL_STYLE: React.CSSProperties = {
-  background: 'var(--bg-soft)',
+  background: 'var(--popup-bg, var(--bg-soft))',
   border: '1px solid var(--border)',
   borderRadius: '6px',
   padding: '4px',
@@ -141,6 +142,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ open, x, y, items, onC
             <button
               type="button"
               disabled={item.disabled}
+              role={typeof item.checked === 'boolean' ? 'menuitemcheckbox' : undefined}
+              aria-checked={typeof item.checked === 'boolean' ? item.checked : undefined}
               aria-haspopup={hasChildren ? 'menu' : undefined}
               aria-expanded={hasChildren ? isSubOpen : undefined}
               onClick={() => {
@@ -163,7 +166,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ open, x, y, items, onC
                 if (!isSubOpen) e.currentTarget.style.background = 'transparent';
               }}
             >
-              <span>{item.label}</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                {item.checked && <Check size={12} aria-hidden="true" />}
+                <span>{item.label}</span>
+              </span>
               {hasChildren && <ChevronRight size={13} aria-hidden="true" />}
             </button>
 
@@ -196,6 +202,8 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ open, x, y, items, onC
                       key={`${sub.label}-${subIdx}`}
                       type="button"
                       disabled={sub.disabled}
+                      role={typeof sub.checked === 'boolean' ? 'menuitemcheckbox' : undefined}
+                      aria-checked={typeof sub.checked === 'boolean' ? sub.checked : undefined}
                       onClick={() => {
                         if (sub.disabled) return;
                         onClose();
@@ -209,7 +217,10 @@ export const ContextMenu: React.FC<ContextMenuProps> = ({ open, x, y, items, onC
                         e.currentTarget.style.background = 'transparent';
                       }}
                     >
-                      <span>{sub.label}</span>
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                        {sub.checked && <Check size={12} aria-hidden="true" />}
+                        <span>{sub.label}</span>
+                      </span>
                     </button>
                   ),
                 )}

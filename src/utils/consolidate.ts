@@ -1,13 +1,40 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-// Client-side wrapper around the shared consolidation algorithm. Pure
-// re-export today; we keep the wrapper so future client-only conveniences
-// (e.g. a Vue-friendly memoization helper) have a place to live without
-// touching the shared module.
+import type { ConsolidationGroup } from '../shared/consolidate.js';
+
+export function limitPhrase(g: ConsolidationGroup, words = true): string {
+  if (!words) return g.kind === 'limitRemoved' ? '-l' : g.value ? `+l ${g.value}` : '+l';
+  if (g.kind === 'limitRemoved') return 'user limit removed';
+  return g.value ? `user limit set to ${g.value}` : 'user limit set';
+}
+
+const MODE_VERBS: Record<string, [string, string]> = {
+  o: ['opped', 'deopped'],
+  v: ['voiced', 'devoiced'],
+};
+
+export function modePhrase(g: ConsolidationGroup, words = true): string {
+  const letter = g.letter ?? '';
+  if (!words) {
+    if (g.kind === 'modeGranted') return ` +${letter}`;
+    if (g.kind === 'modeBriefly') return ` +${letter}-${letter}`;
+    if (g.kind === 'modeRegranted') return ` -${letter}+${letter}`;
+    return ` -${letter}`;
+  }
+  const be = g.visible.length + g.hidden !== 1 ? ' were ' : ' was ';
+  const verb = MODE_VERBS[letter];
+  const given = verb ? verb[0] : `given +${letter}`;
+  if (g.kind === 'modeGranted') return `${be}${given}`;
+  if (g.kind === 'modeBriefly') return `${be}briefly ${given}`;
+  if (g.kind === 'modeRegranted') return `${be}${given} again`;
+  return verb ? `${be}${verb[1]}` : ` lost +${letter}`;
+}
 
 export {
   consolidateRows,
   consolidateMessages,
   CONSOLIDATABLE_TYPES,
+  type ConsolidationGroup,
+  type ConsolidationRow,
 } from '../shared/consolidate.js';

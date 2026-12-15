@@ -9,6 +9,7 @@ import { MemoryRouter } from 'react-router-dom';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { MessageInput } from '../components/MessageInput';
 import { MessageList } from '../components/MessageList';
+import { DeleteMessageModal } from '../components/DeleteMessageModal';
 import { WhoisModal } from '../components/WhoisModal';
 import { SettingsView } from '../views/SettingsView';
 import { registerSocketSenders } from '../services/socketBus';
@@ -72,7 +73,7 @@ describe('Lurker v2.7.2 & main parity', () => {
     useConfigStore.setState({
       checked: false,
       edition: 'standalone',
-      features: { linkPreviews: false, bouncer: false, dcc: false },
+      features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
     });
     useSettingsStore.setState({ values: {} } as any);
     useAuthStore.setState({
@@ -166,10 +167,15 @@ describe('Lurker v2.7.2 & main parity', () => {
     root = createRoot(container);
     act(() => {
       root!.render(
-        React.createElement(MessageList, {
-          buffer: serverBuf,
-          onOpenReactionPicker: () => {},
-        }),
+        React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(MessageList, {
+            buffer: serverBuf,
+            onOpenReactionPicker: () => {},
+          }),
+          React.createElement(DeleteMessageModal),
+        ),
       );
     });
 
@@ -182,6 +188,13 @@ describe('Lurker v2.7.2 & main parity', () => {
 
     act(() => {
       (deleteBtns[0] as HTMLButtonElement).click();
+    });
+    const confirmDelete = Array.from(container.querySelectorAll('button')).find(
+      (b) => b.textContent?.trim() === 'Delete',
+    ) as HTMLButtonElement;
+    expect(confirmDelete).toBeTruthy();
+    act(() => {
+      confirmDelete.click();
     });
     expect(sent).toContainEqual({
       type: 'redact',
@@ -461,7 +474,7 @@ describe('Lurker v2.7.2 & main parity', () => {
     act(() => {
       useConfigStore.setState({
         checked: true,
-        features: { linkPreviews: false, bouncer: false, dcc: false },
+        features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
       });
     });
     expect(container.querySelector('[data-testid="avatars-need-previews-note"]')?.textContent).toContain(
@@ -472,7 +485,7 @@ describe('Lurker v2.7.2 & main parity', () => {
     act(() => {
       useConfigStore.setState({
         checked: true,
-        features: { linkPreviews: true, bouncer: false, dcc: false },
+        features: { linkPreviews: true, bouncer: false, dcc: false, markup: false },
       });
     });
     expect(container.querySelector('[data-testid="avatars-need-previews-note"]')).toBeNull();
@@ -481,7 +494,7 @@ describe('Lurker v2.7.2 & main parity', () => {
     act(() => {
       useConfigStore.setState({
         checked: true,
-        features: { linkPreviews: false, bouncer: false, dcc: false },
+        features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
       });
       useWhoisStore.setState({
         open: true,

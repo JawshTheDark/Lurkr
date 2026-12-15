@@ -1,12 +1,11 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Menu,
   Users,
   Search,
-  MessageSquare,
   Settings,
   HelpCircle,
   Hash,
@@ -17,29 +16,29 @@ import {
   KeyRound,
   PanelLeftOpen,
   Lock,
+  Terminal,
 } from 'lucide-react';
 import { useBuffersStore, type BufferMessage } from '../stores/buffers';
-import { useE2eChannelsStore } from '../stores/e2eChannels';
+import { useFishTargetsStore } from '../stores/fishTargets';
 import { activeBufferFrom, isNetworkOper, useNetworksStore, type Network } from '../stores/networks';
 import { useOperStore } from '../stores/oper';
-import { useThreadsStore } from '../stores/threads';
 import { useSearchStore } from '../stores/search';
 import { useReactionsStore } from '../stores/reactions';
 import { useNicklistCollapseStore } from '../stores/nicklistCollapse';
 import { useSettingsStore } from '../stores/settings';
 import { useDesktopUiStore } from '../stores/desktopUi';
 import { isChannelTarget } from '../shared/channels';
+import { SYSTEM_KEY, isVirtualKey, virtualConfig } from '../lib/virtualBuffers';
 import { cycleActiveBuffer } from '../utils/cycleBuffers';
 import { buildCapabilityContext, formatServerSummary } from '../lib/networkCapabilities';
-import { importE2eKeyringFile } from '../lib/e2eKeyring';
 import { useViewport } from '../hooks/useViewport';
 import { BufferList } from '../components/BufferList';
+import { ConnectionBanner } from '../components/ConnectionBanner';
 import { ScrollingTopic } from '../components/ScrollingTopic';
 import { MessageList } from '../components/MessageList';
 import { MessageInput } from '../components/MessageInput';
 import { MemberList } from '../components/MemberList';
 import { StatusBar } from '../components/StatusBar';
-import { ThreadPanel } from '../components/ThreadPanel';
 import { UploadsModal } from '../components/UploadsModal';
 import { ReactionPickerModal } from '../components/ReactionPickerModal';
 import { NetworkModal } from '../components/NetworkModal';
@@ -76,14 +75,17 @@ export const ChatView: React.FC = () => {
   const isOper = isNetworkOper(activeNetState);
   const operToolbarVisible = useOperStore((s) => s.toolbarVisible);
   const buffers = useBuffersStore((s) => s.buffers);
-  const e2eChannelsByNet = useE2eChannelsStore((s) => s.byNetwork);
-  void e2eChannelsByNet;
-  const isE2eChannel = activeBuffer
-    ? useE2eChannelsStore.getState().isEnabled(activeBuffer.networkId, activeBuffer.target)
+  const fishByNet = useFishTargetsStore((s) => s.byNetwork);
+  void fishByNet;
+  const isFishEncrypted = activeBuffer
+    ? useFishTargetsStore.getState().hasKey(activeBuffer.networkId, activeBuffer.target)
     : false;
-  const activeBufferObj = activeBuffer
-    ? buffers[`${activeBuffer.networkId}::${activeBuffer.target}`]
-    : undefined;
+  const virtualCfg = virtualConfig(activeKey);
+  const activeBufferObj = isVirtualKey(activeKey)
+    ? buffers[activeKey!]
+    : activeBuffer
+      ? buffers[`${activeBuffer.networkId}::${activeBuffer.target}`]
+      : undefined;
   const nicklistCollapsed = useNicklistCollapseStore((s) =>
     activeBuffer ? s.isCollapsed(activeBuffer.networkId, activeBuffer.target) : false,
   );
@@ -113,16 +115,6 @@ export const ChatView: React.FC = () => {
     return useSettingsStore.getState().effective('look.layout.show_channel_list') !== false;
   }, [settingsValues]);
   const pendingChatAction = useDesktopUiStore((s) => s.pendingChatAction);
-  const pendingE2eImport = useDesktopUiStore((s) => s.pendingE2eImport);
-  const e2eImportInputRef = useRef<HTMLInputElement | null>(null);
-  const e2eImportNetIdRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!pendingE2eImport) return;
-    e2eImportNetIdRef.current = pendingE2eImport.networkId;
-    useDesktopUiStore.getState().consumeE2eImport(pendingE2eImport.nonce);
-    e2eImportInputRef.current?.click();
-  }, [pendingE2eImport]);
 
   // Quick Switcher (Ctrl/Cmd+K)
   const [switcherOpen, setSwitcherOpen] = useState(false);
@@ -225,7 +217,13 @@ export const ChatView: React.FC = () => {
     return Object.values(buffers)
       .filter((b) => {
         if (!q) return true;
-        return b.target.toLowerCase().includes(q);
+        if (b.target.toLowerCase().includes(q)) return true;
+        if (b.networkId == null) {
+          return (
+            'system console'.includes(q) || 'lurker'.includes(q) || 'lurkr'.includes(q)
+          );
+        }
+        return false;
       })
       .slice(0, 30);
   }, [buffers, switcherQuery]);
@@ -327,7 +325,13 @@ export const ChatView: React.FC = () => {
         {/* Main Chat Area */}
         <main className="flex-1 flex flex-col min-w-0 min-h-0">
           {/* Header */}
-          <header className="h-12 shrink-0 border-b border-[var(--border)] bg-[var(--bg-secondary)] px-3 flex items-center justify-between gap-3">
+          <header
+            className="h-12 shrink-0 border-b border-[var(--border)] px-3 flex items-center justify-between gap-3"
+            style={{
+              background: 'var(--header-bg, var(--bg-secondary))',
+              color: 'var(--header-fg, var(--text-primary))',
+            }}
+          >
             <div className="flex items-center gap-2 flex-1 min-w-0">
               {isMobile && (
                 <button
@@ -339,11 +343,18 @@ export const ChatView: React.FC = () => {
                 </button>
               )}
 
-              {activeBuffer ? (
+              {virtualCfg ? (
+                <div className="flex items-center gap-2 flex-1 min-w-0">
+                  <Terminal className="w-4 h-4 text-[var(--accent)] shrink-0" />
+                  <span data-testid="header-channel-name" className="font-semibold text-sm truncate">
+                    System Console
+                  </span>
+                </div>
+              ) : activeBuffer ? (
                 <div className="flex items-center gap-2 flex-1 min-w-0">
                   {isChannel ? (
                     <Hash className="w-4 h-4 text-[var(--accent)] shrink-0" />
-                  ) : activeBuffer.target === '*status' ? (
+                  ) : activeBuffer.target === '*status' || activeBuffer.target.startsWith(':server:') ? (
                     <Server className="w-4 h-4 text-[var(--accent)] shrink-0" />
                   ) : (
                     <User className="w-4 h-4 text-[var(--accent)] shrink-0" />
@@ -358,13 +369,13 @@ export const ChatView: React.FC = () => {
                   >
                     {activeBuffer.target}
                   </span>
-                  {isE2eChannel && (
+                  {isFishEncrypted && (
                     <span
-                      title="End-to-end encryption enabled"
+                      title="Encrypted with a FiSH key"
                       className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400 shrink-0"
                     >
-                      <Lock className="w-2.5 h-2.5" />
-                      E2E
+                      <Lock className="w-2.5 h-2.5" aria-label="Encrypted with FiSH" />
+                      FiSH
                     </span>
                   )}
                   {activeBufferObj?.topic && (
@@ -397,16 +408,6 @@ export const ChatView: React.FC = () => {
                   >
                     <Search className="w-4 h-4" />
                   </button>
-                  {activeBufferObj?.id != null && (
-                    <button
-                      type="button"
-                      onClick={() => useThreadsStore.getState().openList(activeBufferObj.id!)}
-                      className="rounded-lg p-1.5 text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]"
-                      title="Threads"
-                    >
-                      <MessageSquare className="w-4 h-4" />
-                    </button>
-                  )}
                   {isChannel && (
                     <>
                       <button
@@ -501,8 +502,10 @@ export const ChatView: React.FC = () => {
             netState={activeNetState}
           />
 
+          <ConnectionBanner />
+
           {/* Message Area */}
-          {activeBuffer && activeBufferObj ? (
+          {(activeBuffer || virtualCfg) && activeBufferObj ? (
             <>
               <div className="flex-1 min-h-0 flex flex-col">
                 <MessageList
@@ -510,12 +513,14 @@ export const ChatView: React.FC = () => {
                   onOpenReactionPicker={(msg) => setReactionTarget(msg)}
                 />
               </div>
-              <MessageInput
-                networkId={activeBuffer.networkId}
-                target={activeBuffer.target}
-                onOpenUploadsModal={() => setUploadsOpen(true)}
-                autoFocus
-              />
+              {(!virtualCfg || virtualCfg.hasInput) && (
+                <MessageInput
+                  networkId={activeBuffer?.networkId ?? null}
+                  target={virtualCfg ? SYSTEM_KEY : activeBuffer!.target}
+                  onOpenUploadsModal={() => setUploadsOpen(true)}
+                  autoFocus
+                />
+              )}
             </>
           ) : (
             <div className="flex-1 flex flex-col items-center justify-center p-6 text-center space-y-3">
@@ -540,9 +545,6 @@ export const ChatView: React.FC = () => {
             </div>
           )}
         </main>
-
-        {/* Thread Drawer */}
-        <ThreadPanel onOpenUploadsModal={() => setUploadsOpen(true)} />
 
         {/* Desktop Member List */}
         {showMembersDesktop && activeBuffer && (
@@ -625,21 +627,6 @@ export const ChatView: React.FC = () => {
       <ProfileEditorModal />
       <OperConsoleModal />
       <DccModal />
-      <input
-        ref={e2eImportInputRef}
-        type="file"
-        accept=".json,application/json"
-        className="hidden"
-        onChange={(e) => {
-          const file = e.target.files?.[0];
-          e.target.value = '';
-          const nid = e2eImportNetIdRef.current;
-          e2eImportNetIdRef.current = null;
-          if (file && nid != null) {
-            void importE2eKeyringFile(nid, file);
-          }
-        }}
-      />
 
       {/* Quick Switcher (Ctrl/Cmd+K) */}
       <AppModal
@@ -668,9 +655,13 @@ export const ChatView: React.FC = () => {
                 }}
                 className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
               >
-                <span className="font-medium text-[var(--text-primary)]">{b.target}</span>
+                <span className="font-medium text-[var(--text-primary)]">
+                  {b.networkId == null ? 'System Console' : b.target}
+                </span>
                 <span className="text-[var(--text-muted)]">
-                  {networks.find((n) => n.id === b.networkId)?.name}
+                  {b.networkId == null
+                    ? 'Lurkr'
+                    : networks.find((n) => n.id === b.networkId)?.name}
                 </span>
               </button>
             ))}

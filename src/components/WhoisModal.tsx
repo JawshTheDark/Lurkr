@@ -46,7 +46,9 @@ import { normalizeWhoisChannels, useWhoisStore, type WhoisResult } from '../stor
 import { prefixClass, splitChannelToken } from '../utils/memberPrefix';
 import { resolveThemedNickColor } from '../lib/nickTheme';
 import { isPeerAway, isPeerOffline, isPeerOnline } from '../utils/peerPresence';
-import { is12Hour, timeInZone } from '../utils/timeZone';
+import { timeInZone } from '../utils/timeZone';
+import { sameName } from '../utils/foldName';
+import { userDateTime, userHour12 } from '../utils/userClock';
 
 const EMPTY_IGNORES: IgnoreEntry[] = [];
 const SUBTLE_BORDER = 'color-mix(in srgb, var(--fg) 14%, var(--border))';
@@ -126,7 +128,7 @@ function formatSignonTime(
   if (Number.isNaN(d.getTime())) return null;
   const ageSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
   const relative = ageSec >= 60 ? formatDuration(ageSec, false) : null;
-  return { formatted: d.toLocaleString(), relative };
+  return { formatted: userDateTime(d.toISOString()) || d.toLocaleString(), relative };
 }
 
 function presenceInfo(
@@ -366,6 +368,7 @@ export const WhoisModal: React.FC = () => {
   const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
   void nickMetaByKey;
   const timeFormat = useSettingsStore((s) => s.effective('look.buffer.time_format')) as string;
+  void timeFormat;
   const networkName = useNetworksStore((s) =>
     networkId != null ? s.networks.find((n) => n.id === networkId)?.name : undefined,
   );
@@ -506,10 +509,14 @@ export const WhoisModal: React.FC = () => {
       : null;
   const otherLines = Array.isArray(result?.other)
     ? result.other.map((s) => String(s).trim()).filter(Boolean)
-    : typeof result?.other === 'string' && result.other.trim()
-      ? [result.other.trim()]
-      : [];
-  const localTime = timeInZone(Date.now(), meta?.tz, is12Hour(timeFormat));
+    : [];
+  const whoisText = useMemo(() => {
+    if (result?.error === 'not_found' || result?.error === 'no_such_nick') return '';
+    const raw = result?.raw;
+    if (!Array.isArray(raw)) return '';
+    return raw.filter((line): line is string => typeof line === 'string').join('\n');
+  }, [result]);
+  const localTime = timeInZone(Date.now(), meta?.tz, userHour12() ?? null);
 
   const presence = presenceInfo(peer, result);
   const userTint = resolveThemedNickColor(resolvedNick, isSelf, { networkId }) || 'var(--accent)';
@@ -575,6 +582,23 @@ export const WhoisModal: React.FC = () => {
           <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
           <span>Refresh</span>
         </button>
+
+        {whoisText && (
+          <button
+            type="button"
+            onClick={() => handleCopy('raw-whois', whoisText)}
+            className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium hover:opacity-90"
+            style={BUTTON_STYLE}
+            title="Copy raw WHOIS output"
+          >
+            {copiedId === 'raw-whois' ? (
+              <Check className="w-3.5 h-3.5 text-[var(--good)]" />
+            ) : (
+              <Copy className="w-3.5 h-3.5" />
+            )}
+            <span>{copiedId === 'raw-whois' ? 'Copied' : 'Copy WHOIS'}</span>
+          </button>
+        )}
 
         {isSelf && (
           <button
@@ -1077,7 +1101,9 @@ export const WhoisModal: React.FC = () => {
               <div className="flex flex-wrap gap-1.5">
                 {channels.map((ch) => {
                   const { prefix, name } = splitChannelToken(ch, prefixSpec);
-                  const isJoined = joinedChannels.has(name.toLowerCase());
+                  const isJoined =
+                    joinedChannels.has(name.toLowerCase()) ||
+                    Array.from(joinedChannels).some((j) => sameName(networkId, j, name));
                   const prefixColor = prefixColorFor(prefix, prefixSpec);
                   return (
                     <button

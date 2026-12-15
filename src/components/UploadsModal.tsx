@@ -4,6 +4,7 @@
 import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import {
   Check,
+  CheckSquare,
   Copy,
   Eye,
   File as FileIcon,
@@ -11,8 +12,10 @@ import {
   FileAudio,
   FileText,
   FileVideo,
+  Loader2,
   Plus,
   Search,
+  Square,
   Star,
   Trash2,
   Upload,
@@ -72,12 +75,37 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
   const [copiedId, setCopiedId] = useState<number | null>(null);
   const [deleteFailedIds, setDeleteFailedIds] = useState<Record<number, boolean>>({});
   const [dragOver, setDragOver] = useState(false);
+  const [selecting, setSelecting] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const anchorIdRef = useRef<number | null>(null);
+  const [bulk, setBulk] = useState<{ done: number; total: number; doing: string } | null>(null);
+  const [bulkError, setBulkError] = useState('');
+  const [failedBulk, setFailedBulk] = useState<number[]>([]);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setSelecting(false);
+      setSelectedIds(new Set());
+      anchorIdRef.current = null;
+      setBulkError('');
+      setFailedBulk([]);
+      return;
+    }
     void useUploadsStore.getState().loadRecent();
   }, [open]);
+
+  useEffect(() => {
+    if (selectedIds.size === 0) return;
+    const shown = new Set(recent.map((u) => u.id));
+    let changed = false;
+    const next = new Set<number>();
+    for (const id of selectedIds) {
+      if (shown.has(id)) next.add(id);
+      else changed = true;
+    }
+    if (changed) setSelectedIds(next);
+  }, [recent, selectedIds]);
 
   useEffect(() => {
     if (!open) return;
@@ -122,12 +150,148 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
     }
   };
 
+  const destroys = (u: UploadItem) => Boolean(u.can_delete && !u.removed && !deleteFailedIds[u.id]);
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    anchorIdRef.current = null;
+    setFailedBulk([]);
+    setBulkError('');
+  };
+
+  const leaveSelecting = () => {
+    setSelecting(false);
+    clearSelection();
+  };
+
+  const handleToggleSelecting = () => {
+    if (bulk) return;
+    if (selecting) leaveSelecting();
+    else {
+      setSelecting(true);
+      clearSelection();
+    }
+  };
+
+  const handlePick = (e: React.MouseEvent, item: UploadItem) => {
+    if (bulk) return;
+    const next = new Set(selectedIds);
+    const from = anchorIdRef.current == null ? -1 : recent.findIndex((r) => r.id === anchorIdRef.current);
+    const to = recent.findIndex((r) => r.id === item.id);
+    if (e.shiftKey && from >= 0 && to >= 0) {
+      const on = !next.has(item.id);
+      for (let i = Math.min(from, to); i <= Math.max(from, to); i++) {
+        if (on) next.add(recent[i]!.id);
+        else next.delete(recent[i]!.id);
+      }
+    } else if (!next.delete(item.id)) {
+      next.add(item.id);
+    }
+    anchorIdRef.current = item.id;
+    setSelectedIds(next);
+  };
+
+  const runBulk = async (
+    rows: UploadItem[],
+    act: (u: UploadItem) => Promise<unknown>,
+    words: { doing: string; done: string },
+  ) => {
+    setBulk({ done: 0, total: rows.length, doing: words.doing });
+    setBulkError('');
+    setFailedBulk([]);
+    const curSelected = new Set(selectedIds);
+    const failed: UploadItem[] = [];
+    const offerable: number[] = [];
+    const reasons: string[] = [];
+    let stopped = '';
+    let left = 0;
+    for (let i = 0; i < rows.length; i++) {
+      const u = rows[i]!;
+      try {
+        await act(u);
+        curSelected.delete(u.id);
+        setSelectedIds(new Set(curSelected));
+      } catch (err: any) {
+        const reason = err?.message || 'failed';
+        if (err?.status === 429) {
+          stopped = reason;
+          left = rows.length - i;
+          break;
+        }
+        failed.push(u);
+        if (!reasons.includes(reason)) reasons.push(reason);
+        if (destroys(u) && err?.status !== 503) offerable.push(u.id);
+      }
+      setBulk({ done: i + 1, total: rows.length, doing: words.doing });
+    }
+    setBulk(null);
+    const said: string[] = [];
+    if (failed.length) {
+      said.push(
+        `${plural(failed.length, 'share', 'shares')} could not be ${words.done}: ${reasons.join('; ')}.`,
+      );
+    }
+    if (left) {
+      said.push(`Stopped with ${plural(left, 'share', 'shares')} not ${words.done}: ${stopped}.`);
+    }
+    const errText = said.join(' ');
+    setBulkError(errText);
+    setFailedBulk(offerable);
+    if (curSelected.size === 0) {
+      leaveSelecting();
+      setBulkError(errText);
+    }
+  };
+
+  const handleBulkDelete = async () => {
+    if (bulk) return;
+    const rows = recent.filter((u) => selectedIds.has(u.id));
+    if (rows.length === 0) return;
+    const files = rows.filter(destroys).length;
+    const records = rows.length - files;
+    const ask =
+      files && records
+        ? `Delete ${plural(files, 'file', 'files')} and remove ${plural(records, 'other', 'others')} from your uploads list? Deleted files are removed from storage.`
+        : files
+          ? `Delete ${plural(files, 'file', 'files')}? ${files === 1 ? 'It is' : 'They are'} removed from storage.`
+          : `Remove ${plural(records, 'share', 'shares')} from your uploads list? The files stay where they are.`;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(ask)) {
+      return;
+    }
+    await runBulk(
+      rows,
+      (u) => (destroys(u) ? useUploadsStore.getState().remove(u.id) : useUploadsStore.getState().forget(u.id)),
+      files ? { doing: 'Deleting', done: 'deleted' } : { doing: 'Removing', done: 'removed' },
+    );
+  };
+
+  const handleForgetFailed = async () => {
+    if (bulk) return;
+    const failedSet = new Set(failedBulk.filter((id) => selectedIds.has(id)));
+    const rows = recent.filter((u) => failedSet.has(u.id));
+    if (rows.length === 0) return;
+    const ask = `Remove ${plural(rows.length, 'share', 'shares')} from your uploads list? The files stay where they are.`;
+    if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(ask)) {
+      return;
+    }
+    await runBulk(
+      rows,
+      (u) => useUploadsStore.getState().forget(u.id),
+      { doing: 'Removing', done: 'removed' },
+    );
+  };
+
+  const failedTickedCount = failedBulk.filter((id) => selectedIds.has(id)).length;
+  const allSelected = recent.length > 0 && recent.every((u) => selectedIds.has(u.id));
   const favoritesTruncated = useUploadsStore.getState().favoritesTruncated();
 
   return (
     <AppModal
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!bulk) onClose();
+      }}
       width="760px"
       title={
         <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '12px' }}>
@@ -211,6 +375,7 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
             <input
               type="text"
               value={searchInput}
+              disabled={bulk !== null}
               onChange={(e) => setSearchInput(e.target.value)}
               placeholder="Search filename..."
               style={{
@@ -222,7 +387,7 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
                 fontSize: '0.9em',
               }}
             />
-            {searchInput && (
+            {searchInput && !bulk && (
               <button
                 type="button"
                 onClick={() => setSearchInput('')}
@@ -241,6 +406,7 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
 
           <button
             type="button"
+            disabled={bulk !== null}
             onClick={() => void useUploadsStore.getState().setFilters({ favoritesOnly: !favoritesOnly })}
             style={{
               display: 'inline-flex',
@@ -251,13 +417,36 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
               border: '1px solid var(--border)',
               background: favoritesOnly ? 'var(--accent)' : 'var(--bg)',
               color: favoritesOnly ? '#000' : 'var(--fg)',
-              cursor: 'pointer',
+              cursor: bulk ? 'not-allowed' : 'pointer',
               fontSize: '0.85em',
               fontWeight: favoritesOnly ? 600 : 400,
             }}
           >
             <Star size={14} fill={favoritesOnly ? 'currentColor' : 'none'} />
             Starred
+          </button>
+
+          <button
+            type="button"
+            disabled={bulk !== null}
+            aria-pressed={selecting}
+            onClick={handleToggleSelecting}
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '5px 10px',
+              borderRadius: '5px',
+              border: '1px solid var(--border)',
+              background: selecting ? 'var(--accent)' : 'var(--bg)',
+              color: selecting ? '#000' : 'var(--fg)',
+              cursor: bulk ? 'not-allowed' : 'pointer',
+              fontSize: '0.85em',
+              fontWeight: selecting ? 600 : 400,
+            }}
+          >
+            <CheckSquare size={14} />
+            Select
           </button>
         </div>
 
@@ -268,6 +457,7 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
               <button
                 key={tab.label}
                 type="button"
+                disabled={bulk !== null}
                 onClick={() => void useUploadsStore.getState().setFilters({ kind: tab.id })}
                 style={{
                   padding: '4px 10px',
@@ -296,6 +486,109 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
           <div style={{ color: 'var(--bad)', fontSize: '0.9em' }}>{failedMessage}</div>
         )}
         {listError && <div style={{ color: 'var(--bad)', fontSize: '0.9em' }}>{listError}</div>}
+        {bulkError && (
+          <div style={{ color: 'var(--bad)', fontSize: '0.9em' }}>
+            {bulkError}{' '}
+            {failedTickedCount > 0 && (
+              <button
+                type="button"
+                disabled={bulk !== null}
+                onClick={() => void handleForgetFailed()}
+                style={{
+                  background: 'none',
+                  border: 'none',
+                  color: 'var(--link)',
+                  textDecoration: 'underline',
+                  cursor: 'pointer',
+                  padding: 0,
+                  font: 'inherit',
+                }}
+              >
+                Remove {failedTickedCount === 1 ? 'it' : 'them'} from the list instead
+              </button>
+            )}
+          </div>
+        )}
+
+        {selecting && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              flexWrap: 'wrap',
+              gap: '8px',
+              padding: '6px 10px',
+              borderRadius: '6px',
+              border: '1px solid var(--border)',
+              background: 'var(--bg)',
+            }}
+          >
+            <span aria-live="polite" style={{ fontSize: '0.85em', color: 'var(--fg-muted)' }}>
+              {selectedIds.size} selected
+            </span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+              <button
+                type="button"
+                disabled={bulk !== null || allSelected}
+                onClick={() => setSelectedIds(new Set(recent.map((u) => u.id)))}
+                style={{
+                  padding: '4px 9px',
+                  borderRadius: '4px',
+                  border: '1px solid var(--border)',
+                  background: 'var(--bg-soft)',
+                  color: 'var(--fg)',
+                  fontSize: '0.82em',
+                  cursor: 'pointer',
+                }}
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                disabled={bulk !== null || selectedIds.size === 0}
+                onClick={() => void handleBulkDelete()}
+                style={{
+                  display: 'inline-flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 9px',
+                  borderRadius: '4px',
+                  border: '1px solid var(--bad)',
+                  background: 'transparent',
+                  color: 'var(--bad)',
+                  fontSize: '0.82em',
+                  fontWeight: 600,
+                  cursor: bulk !== null || selectedIds.size === 0 ? 'not-allowed' : 'pointer',
+                  opacity: selectedIds.size === 0 ? 0.5 : 1,
+                }}
+              >
+                {bulk ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}
+                <span>
+                  {bulk
+                    ? `${bulk.doing} ${Math.min(bulk.done + 1, bulk.total)} of ${bulk.total}`
+                    : 'Delete'}
+                </span>
+              </button>
+              <button
+                type="button"
+                disabled={bulk !== null}
+                onClick={handleToggleSelecting}
+                style={{
+                  padding: '4px 9px',
+                  borderRadius: '4px',
+                  border: '1px solid var(--border)',
+                  background: 'transparent',
+                  color: 'var(--fg-muted)',
+                  fontSize: '0.82em',
+                  cursor: 'pointer',
+                }}
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
 
         {!loading && recent.length === 0 && (
           <div style={{ padding: '40px 16px', textAlign: 'center', color: 'var(--fg-muted)' }}>
@@ -317,17 +610,24 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
             const isAudio = item.mime?.startsWith('audio/');
             const canPreview = !item.removed && (isImage || isVideo || isAudio);
             const isDel = item.can_delete && !item.removed && !deleteFailedIds[item.id];
+            const isPicked = selecting && selectedIds.has(item.id);
             return (
               <div
                 key={item.id}
+                onClick={(e) => {
+                  if (selecting) handlePick(e, item);
+                }}
                 style={{
-                  border: '1px solid var(--border)',
+                  border: isPicked ? '1px solid var(--accent)' : '1px solid var(--border)',
+                  outline: isPicked ? '1px solid var(--accent)' : 'none',
                   borderRadius: '6px',
                   background: 'var(--bg)',
                   overflow: 'hidden',
                   display: 'flex',
                   flexDirection: 'column',
                   opacity: item.removed ? 0.55 : 1,
+                  cursor: selecting ? 'pointer' : undefined,
+                  userSelect: selecting ? 'none' : undefined,
                 }}
               >
                 <div
@@ -341,6 +641,23 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
                     overflow: 'hidden',
                   }}
                 >
+                  {selecting && (
+                    <div
+                      style={{
+                        position: 'absolute',
+                        top: '5px',
+                        left: '5px',
+                        zIndex: 2,
+                        color: isPicked ? 'var(--accent)' : '#fff',
+                        background: 'rgba(0,0,0,0.55)',
+                        borderRadius: '4px',
+                        padding: '3px',
+                        display: 'flex',
+                      }}
+                    >
+                      {isPicked ? <CheckSquare size={14} /> : <Square size={14} />}
+                    </div>
+                  )}
                   {thumb && !item.removed ? (
                     <img
                       src={thumb}
@@ -353,7 +670,7 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
                       <KindIcon mime={item.mime} />
                     </div>
                   )}
-                  {!item.removed && (
+                  {!item.removed && !selecting && (
                     <button
                       type="button"
                       title={item.favorite ? 'Unstar' : 'Star'}
@@ -388,7 +705,14 @@ export const UploadsModal: React.FC<UploadsModalProps> = ({ open, onClose }) => 
                   >
                     {item.removed ? '(removed)' : item.filename || 'upload'}
                   </div>
-                  <div style={{ display: 'flex', gap: '4px', justifyContent: 'space-between' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      gap: '4px',
+                      justifyContent: 'space-between',
+                      ...(selecting ? { pointerEvents: 'none', opacity: 0.45 } : {}),
+                    }}
+                  >
                     <div style={{ display: 'flex', gap: '4px' }}>
                       {canInsert && !item.removed && (
                         <button

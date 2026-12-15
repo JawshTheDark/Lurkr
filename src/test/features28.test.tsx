@@ -26,7 +26,7 @@ import { useAuthStore } from '../stores/auth';
 import { useBuffersStore } from '../stores/buffers';
 import { useConfigStore } from '../stores/config';
 import { useDesktopUiStore } from '../stores/desktopUi';
-import { useE2eChannelsStore } from '../stores/e2eChannels';
+import { useFishTargetsStore } from '../stores/fishTargets';
 import { useNetworksStore } from '../stores/networks';
 import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useNetworkPresetsStore } from '../stores/recentBuffers';
@@ -77,7 +77,7 @@ describe('Lurker 2.8 feature parity suite', () => {
     useConfigStore.setState({
       checked: true,
       edition: 'standalone',
-      features: { linkPreviews: true, bouncer: true, dcc: true },
+      features: { linkPreviews: true, bouncer: true, dcc: true, markup: false },
     });
   });
 
@@ -146,7 +146,7 @@ describe('Lurker 2.8 feature parity suite', () => {
     expect(layered).toEqual({ colorSlot: 1, tz: 'Asia/Tokyo' });
   });
 
-  it('dispatches metadata, nickmeta, and e2e slash commands cleanly', async () => {
+  it('dispatches metadata, nickmeta, and FiSH slash commands cleanly', async () => {
     useSettingsStore.setState({
       values: { 'look.nick.colors': ['#ed6c89', '#a9dc76', '#78dce8'] },
     });
@@ -159,6 +159,8 @@ describe('Lurker 2.8 feature parity suite', () => {
         metadataLimits: { maxSubs: 8, maxKeys: 8, maxValueBytes: 1024, beforeConnect: false },
       },
     ]);
+
+    useBuffersStore.getState().ensure(1, '#lurker');
 
     await dispatchSlashCommand('/color #33cc55', 1, '#lurker');
     await dispatchSlashCommand('/tz europe/berlin', 1, '#lurker');
@@ -174,13 +176,42 @@ describe('Lurker 2.8 feature parity suite', () => {
 
     expect(parseNickMetaCommand('Jawsh color 1', { paletteSize: 3, snap: () => 0, isSelf: (n) => n === 'Jawsh' })).toHaveProperty('error');
 
-    await dispatchSlashCommand('/e2e on #lurker quiet', 1, '#lurker');
-    await dispatchSlashCommand('/e2e export', 1, '#lurker');
-    expect(sent).toContainEqual({ type: 'e2e', networkId: 1, target: '#lurker', args: 'on #lurker quiet' });
-    expect(sent).toContainEqual({ type: 'e2e-export', networkId: 1 });
+    await dispatchSlashCommand('/setkey #lurker my-secret', 1, '#lurker');
+    await dispatchSlashCommand('/showkey', 1, '#lurker');
+    await dispatchSlashCommand('/delkey', 1, '#lurker');
+    await dispatchSlashCommand('/keyx alice', 1, '#lurker');
+    expect(sent).toContainEqual({
+      type: 'fish',
+      action: 'setkey',
+      networkId: 1,
+      target: '#lurker',
+      issuingTarget: '#lurker',
+      key: 'my-secret',
+    });
+    expect(sent).toContainEqual({
+      type: 'fish',
+      action: 'showkey',
+      networkId: 1,
+      target: '#lurker',
+      issuingTarget: '#lurker',
+    });
+    expect(sent).toContainEqual({
+      type: 'fish',
+      action: 'delkey',
+      networkId: 1,
+      target: '#lurker',
+      issuingTarget: '#lurker',
+    });
+    expect(sent).toContainEqual({
+      type: 'fish',
+      action: 'keyx',
+      networkId: 1,
+      target: 'alice',
+      issuingTarget: '#lurker',
+    });
   });
 
-  it('renders author clock tooltip and RPE2E lock icon in MessageList while isolating relayed lines', () => {
+  it('renders author clock tooltip and FiSH lock icon in MessageList while isolating relayed lines', () => {
     useNetworksStore.getState().applySnapshot([
       {
         networkId: 1,
@@ -205,7 +236,7 @@ describe('Lurker 2.8 feature parity suite', () => {
           nick: 'alice',
           text: 'secret encrypted hello',
           time: '2026-11-28T15:00:00Z',
-          e2e: true,
+          fish: true,
         },
         {
           id: 2,
@@ -227,8 +258,8 @@ describe('Lurker 2.8 feature parity suite', () => {
       root!.render(React.createElement(MessageList, { buffer: buf, onOpenReactionPicker: () => {} }));
     });
 
-    // Encrypted lock icon rendered on E2E message
-    expect(container.querySelector('[aria-label="End-to-end encrypted"]')).toBeTruthy();
+    // Encrypted lock icon rendered on FiSH message
+    expect(container.querySelector('[aria-label="Encrypted with FiSH"]')).toBeTruthy();
 
     // First message uses display name & timezone tooltip; second relayed line must NOT use local metadata
     const expectedTitle = theirTimeTitle('AliceDev', '2026-11-28T15:00:00Z', 'Europe/Berlin', false);
@@ -314,7 +345,7 @@ describe('Lurker 2.8 feature parity suite', () => {
     });
   });
 
-  it('controls RPE2E in ChannelModal and renders lock badge + network reorder in BufferList', () => {
+  it('shows FiSH status in ChannelModal and renders lock badge + network reorder in BufferList', () => {
     useNetworksStore.setState({
       networks: [
         { id: 1, name: 'NetOne', host: 'one.irc', port: 6697, nick: 'Jawsh', tls: true },
@@ -322,12 +353,12 @@ describe('Lurker 2.8 feature parity suite', () => {
       ],
     });
     useNetworksStore.getState().applySnapshot([
-      { networkId: 1, nick: 'Jawsh', state: 'connected', channels: ['#e2e'] },
+      { networkId: 1, nick: 'Jawsh', state: 'connected', channels: ['#fish'] },
       { networkId: 2, nick: 'Jawsh', state: 'connected', channels: [] },
     ]);
-    useE2eChannelsStore.getState().applySnapshot([{ networkId: 1, e2eChannels: ['#e2e'] }]);
-    useBuffersStore.getState().ensure(1, '#e2e');
-    useBuffersStore.getState().setJoined(1, '#e2e', true);
+    useFishTargetsStore.getState().applySnapshot([{ networkId: 1, fishTargets: ['#fish'] }]);
+    useBuffersStore.getState().ensure(1, '#fish');
+    useBuffersStore.getState().setJoined(1, '#fish', true);
 
     root = createRoot(container);
     act(() => {
@@ -341,7 +372,7 @@ describe('Lurker 2.8 feature parity suite', () => {
             React.createElement(ChannelModal, {
               open: true,
               networkId: 1,
-              target: '#e2e',
+              target: '#fish',
               onClose: () => {},
             }),
             React.createElement(BufferList, {
@@ -358,23 +389,9 @@ describe('Lurker 2.8 feature parity suite', () => {
       );
     });
 
-    expect(container.textContent).toContain('End-to-End Encryption (RPE2E)');
-    const disableBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Disable E2E'),
-    ) as HTMLButtonElement;
-    expect(disableBtn).toBeTruthy();
-    act(() => {
-      disableBtn.click();
-    });
-    expect(sent).toContainEqual({ type: 'e2e', networkId: 1, target: '#e2e', args: 'off #e2e' });
-
-    const quietBtn = Array.from(container.querySelectorAll('button')).find((b) =>
-      b.textContent?.includes('Mode: quiet'),
-    ) as HTMLButtonElement;
-    act(() => {
-      quietBtn.click();
-    });
-    expect(sent).toContainEqual({ type: 'e2e', networkId: 1, target: '#e2e', args: 'mode #e2e quiet' });
+    expect(container.textContent).toContain('FiSH Blowfish Encryption');
+    expect(container.textContent).toContain('Key set');
+    expect(container.querySelector('[aria-label="Encrypted with FiSH"]')).toBeTruthy();
   });
 
   it('submits upstream network schema with secret clearing, CertFP generate, and SOCKS5 proxy in NetworkModal', async () => {

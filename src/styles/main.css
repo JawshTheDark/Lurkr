@@ -36,6 +36,30 @@
      look.color.buffer.* once the settings store loads. */
   --buffer-unread: var(--accent);
   --buffer-highlight: var(--warn);
+  --buffer-header: var(--fg-muted);
+  --buffer-name: var(--fg);
+  --buffer-muted: var(--fg-muted);
+  --buffer-offline: var(--fg-muted);
+
+  /* Panel backgrounds and message colors with settings of their own */
+  --buffer-bg: var(--bg);
+  --buffer-accent: var(--accent);
+  --buffer-border: var(--border);
+  --buffer-connected: var(--good);
+  --buffer-connecting: var(--warn);
+  --buffer-disconnected: var(--bad);
+  --buffer-selected-bg: var(--bg-soft);
+  --header-bg: var(--bg);
+  --composer-bg: var(--bg);
+  --member-bg: var(--bg);
+  --member-away: var(--fg-muted);
+  --header-fg: var(--fg-muted);
+  --composer-fg: var(--fg);
+  --popup-bg: var(--bg);
+  --unread-marker: var(--warn);
+  --date-marker: var(--fg-muted);
+  --time-fg: var(--fg-muted);
+  --scrollbar: var(--bg-soft);
 
   /* Member-list mode prefix colors */
   --member-owner: #ed6c89;
@@ -45,6 +69,7 @@
   --member-voice: #b3db82;
 
   --mono: 'Input Mono', 'Input', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  --monospace-run: var(--mono);
   --font-size: 14px;
   --font-weight: 400;
   /* Compact-layout density (#1186): rewritten live by useTheme from
@@ -188,6 +213,11 @@
      and z-index); not in the settings registry. */
   --shadow-popover: 0 4px 14px rgba(0, 0, 0, 0.45);
   --shadow-popover-up: 0 -4px 12px rgba(0, 0, 0, 0.4);
+}
+
+:root[data-scheme='light'] {
+  --shadow-popover: 0 4px 14px rgba(0, 0, 0, 0.16);
+  --shadow-popover-up: 0 -4px 12px rgba(0, 0, 0, 0.14);
 }
 
 /* Mobile bumps the base size to 16px. Two reasons: iOS Safari auto-zooms
@@ -666,15 +696,69 @@ textarea::placeholder {
   background: transparent;
 }
 *::-webkit-scrollbar-thumb {
-  background: var(--bg-soft);
+  background: var(--scrollbar);
   border: 2px solid var(--bg);
 }
 *::-webkit-scrollbar-thumb:hover {
   background: var(--fg-muted);
 }
 * {
-  scrollbar-color: var(--bg-soft) transparent;
+  scrollbar-color: var(--scrollbar) transparent;
   scrollbar-width: thin;
+}
+
+:root.custom-selection ::selection {
+  background: var(--selection-bg, Highlight);
+  color: var(--selection-fg, HighlightText);
+}
+
+/* Connection status overlay banner */
+.connection-banner {
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+  flex: 0 0 auto;
+  height: 0;
+  padding: 0 var(--space-6);
+  z-index: var(--z-raised);
+  pointer-events: none;
+}
+.connection-banner.app {
+  position: fixed;
+  top: env(safe-area-inset-top, 0px);
+  left: 0;
+  right: 0;
+  z-index: var(--z-toast);
+}
+.connection-banner-box {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  max-width: 100%;
+  margin-top: var(--space-4);
+  padding: var(--space-3) var(--space-6);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-popover);
+  color: var(--fg);
+  text-align: center;
+  font-size: 0.9em;
+}
+.connection-banner-box.blocked {
+  pointer-events: auto;
+  text-align: start;
+}
+.connection-banner-dot {
+  flex: 0 0 auto;
+  width: var(--space-4);
+  height: var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--warn);
+}
+.connection-banner-box.offline .connection-banner-dot,
+.connection-banner-box.blocked .connection-banner-dot {
+  background: var(--bad);
 }
 
 /* Paused-account read-only shell. The wrapper is invisible to layout until the

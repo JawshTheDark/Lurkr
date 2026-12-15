@@ -56,7 +56,7 @@ describe('App boot sequence', () => {
     useConfigStore.setState({
       checked: false,
       edition: 'standalone',
-      features: { linkPreviews: false, bouncer: false, dcc: false },
+      features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
     });
     container = document.createElement('div');
     document.body.appendChild(container);

@@ -1,8 +1,24 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-// OKLCH palette adaptation for peer/own IRCv3 `color` metadata (#1452).
-// Preserves hue while clamping lightness and chroma into the active nick palette's range.
+// A colour somebody else chose, brought onto this theme (#1452). A metadata
+// `color` is a raw hex that knows nothing of the viewer's theme; painted as
+// sent it can vanish into the background or clash with everything around it,
+// so it is never painted as sent.
+//
+// `adaptToPalette` keeps the colour's hue and brings its lightness and chroma
+// inside the range of the theme's nick palette: a dark green stays green and
+// reads like the nicks around it. This is
+// Halloy's approach (`adapt_nickname_color`), worked in OKLCH against the
+// palette where Halloy has a single nickname colour. Snapping to the nearest
+// palette entry was tried first and dropped: a palette holds a handful of
+// hues at one lightness, so lightness decided the match and a dark green
+// landed on blue.
+//
+// `snapToPalette` still picks a palette SLOT for a colour (`/nickmeta <nick>
+// color #hex`); it adapts first, so it too matches on hue.
+//
+// Pure maths, shared so every client shows the same hex the same way.
 
 export interface Rgb8 {
   r: number;
@@ -17,7 +33,7 @@ function linear(channel: number): number {
   return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
 }
 
-/** sRGB (8-bit) to OKLab (Bjorn Ottosson's matrices). */
+/** sRGB (8-bit) to OKLab (Björn Ottosson's matrices). */
 export function srgbToOklab({ r, g, b }: Rgb8): Lab {
   const lr = linear(r);
   const lg = linear(g);
@@ -56,6 +72,7 @@ function fromLch(l: number, c: number, h: number): Lab {
   return [l, c * Math.cos(h), c * Math.sin(h)];
 }
 
+/** The most chroma sRGB can show at this lightness and hue. */
 function maxChroma(l: number, h: number): number {
   let lo = 0;
   let hi = 0.4;
@@ -67,6 +84,9 @@ function maxChroma(l: number, h: number): number {
   return lo;
 }
 
+// A colour as lightness, chroma, hue (radians) and saturation: its chroma as a
+// share of what its lightness and hue allow, so a dark green and a pastel
+// green can be as "green" as each other. A near-grey has no hue to keep.
 function toLchs(rgb: Rgb8): { l: number; c: number; h: number; s: number } {
   const [l, a, b] = srgbToOklab(rgb);
   const c = Math.hypot(a, b);
@@ -77,7 +97,12 @@ function toLchs(rgb: Rgb8): { l: number; c: number; h: number; s: number } {
 }
 
 /**
- * Adapt `target` to the palette's lightness range and chroma ceiling while keeping hue.
+ * `target` as this palette would show it:
+ * - its own hue;
+ * - its own lightness, held inside the palette's range (the darkest and
+ *   lightest entries are what the theme's author found readable);
+ * - its own saturation, with no more chroma than the palette's most vivid entry.
+ * Null when the palette has no colour in it. A null entry is skipped.
  */
 export function adaptToPalette(target: Rgb8, palette: ReadonlyArray<Rgb8 | null>): Rgb8 | null {
   const tones = palette.filter((entry): entry is Rgb8 => !!entry).map(toLchs);
@@ -92,13 +117,18 @@ export function adaptToPalette(target: Rgb8, palette: ReadonlyArray<Rgb8 | null>
   return { r: gamma(r), g: gamma(g), b: gamma(b) };
 }
 
+/** `#rrggbb`, lower case. */
 export function rgbToHex({ r, g, b }: Rgb8): string {
   return `#${[r, g, b].map((c) => c.toString(16).padStart(2, '0')).join('')}`;
 }
 
 /**
- * Index of the palette entry nearest in OKLab hue-chroma tint to `target`, or -1 for
- * greys or empty palettes.
+ * The index of the palette entry nearest in tint to `target`, or -1 when the
+ * palette has no colour in it. The colour is adapted first and lightness is
+ * left out of the distance: within a palette it says little, and it is what
+ * sent a dark green to blue. Also -1 for a grey, black or white: with no tint
+ * there is nothing to match on, and any slot would be a guess. A null entry is
+ * skipped. On a tie the first wins, so the answer never depends on iteration quirks.
  */
 export function snapToPalette(target: Rgb8, palette: ReadonlyArray<Rgb8 | null>): number {
   const adapted = adaptToPalette(target, palette);

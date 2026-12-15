@@ -10,6 +10,7 @@ export interface Features {
   linkPreviews: boolean;
   bouncer: boolean;
   dcc: boolean;
+  markup: boolean;
 }
 
 let inflight: Promise<Edition> | null = null;
@@ -26,7 +27,7 @@ interface ConfigState {
 
 export const useConfigStore = create<ConfigState>((set, get) => ({
   edition: 'standalone',
-  features: { linkPreviews: false, bouncer: false, dcc: false },
+  features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
   jitsiUrl: null,
   checked: false,
   setJitsiUrl: (url) => set({ jitsiUrl: url }),
@@ -45,6 +46,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
             linkPreviews: data.features?.linkPreviews === true,
             bouncer: data.features?.bouncer === true,
             dcc: data.features?.dcc === true,
+            markup: data.features?.markup === true,
           },
           checked: true,
         });
@@ -60,7 +62,7 @@ export const useConfigStore = create<ConfigState>((set, get) => ({
   reset: () =>
     set({
       edition: 'standalone',
-      features: { linkPreviews: false, bouncer: false, dcc: false },
+      features: { linkPreviews: false, bouncer: false, dcc: false, markup: false },
       jitsiUrl: null,
       checked: false,
     }),

@@ -33,7 +33,10 @@ interface BuffersStore {
 export interface FavoritesOrder {
   friends: Array<{ networkId: string | number; target: string }>;
   channels: Array<{ networkId: string | number; target: string }>;
-  // `${networkId}::${lowercased target}` keys of every favorite.
+  categories?: Array<{
+    id: number;
+    buffers: Array<{ networkId: string | number; target: string }>;
+  }>;
   excludeKeys: Set<string>;
 }
 
@@ -49,6 +52,11 @@ interface BufferOrderArgs {
 // network. Non-numeric strings so they can never alias a real network id.
 export const FRIENDS_GROUP_ID = 'group:friends';
 export const FAVORITES_GROUP_ID = 'group:favorites';
+export const categoryGroupId = (id: number): string => `group:category:${id}`;
+export function categoryIdOfGroup(groupId: string | number): number | null {
+  const m = typeof groupId === 'string' ? /^group:category:(\d+)$/.exec(groupId) : null;
+  return m ? Number(m[1]) : null;
+}
 
 interface BufferOrderEntry {
   networkId: string | number;
@@ -93,9 +101,9 @@ export function flattenBufferOrder({
   const out: BufferOrderEntry[] = [];
   const exclude = favorites?.excludeKeys;
   const isExcluded = (networkId: string | number, target: string): boolean =>
-    !!exclude && exclude.has(`${networkId}::${target.toLowerCase()}`);
+    !!exclude && (exclude.has(`${networkId}::${target}`) || exclude.has(`${networkId}::${target.toLowerCase()}`));
 
-  // Favorites sections first (matches the sidebar): FRIENDS then FAVORITES.
+  // Favorites sections first (matches the sidebar): FRIENDS then FAVORITES, then custom categories.
   for (const dm of favorites?.friends || []) {
     out.push({
       networkId: dm.networkId,
@@ -111,6 +119,16 @@ export function flattenBufferOrder({
       key: `${ch.networkId}::${ch.target}`,
       groupId: FAVORITES_GROUP_ID,
     });
+  }
+  for (const category of favorites?.categories || []) {
+    for (const row of category.buffers) {
+      out.push({
+        networkId: row.networkId,
+        target: row.target,
+        key: `${row.networkId}::${row.target}`,
+        groupId: categoryGroupId(category.id),
+      });
+    }
   }
 
   for (const net of networks) {

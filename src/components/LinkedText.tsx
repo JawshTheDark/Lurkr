@@ -8,7 +8,7 @@ import { useSettingsStore } from '../stores/settings';
 import { useThemesStore } from '../stores/themes';
 import { getMircPalette } from '../lib/nickTheme';
 import { openExternalUrl } from '../lib/externalUrl';
-import { hidesText, ircColor, parseIrcFormatting } from '../utils/nickColor';
+import { hidesText, ircColor, MONOSPACE_RUN_FONT, parseIrcFormatting } from '../utils/nickColor';
 
 interface Segment {
   text: string;
@@ -41,7 +41,7 @@ function parseIrcSegments(input: string, mircPalette: readonly string[]): Segmen
       underline: run.underline || undefined,
       strike: run.strike || undefined,
       reverse: run.reverse || undefined,
-      mono: run.mono || undefined,
+      mono: run.monospace || undefined,
       fg,
       bg,
       spoiler: hidesText(run.fg, run.bg) || undefined,
@@ -208,7 +208,7 @@ export const LinkedText: React.FC<LinkedTextProps> = ({
             [seg.underline ? 'underline' : '', seg.strike ? 'line-through' : '']
               .filter(Boolean)
               .join(' ') || undefined,
-          fontFamily: seg.mono ? 'var(--mono)' : undefined,
+          fontFamily: seg.mono ? MONOSPACE_RUN_FONT : undefined,
         };
         if (seg.spoiler && !disableLinks) {
           return (

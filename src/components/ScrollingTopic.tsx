@@ -104,7 +104,7 @@ export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId
       title={plainTopic}
       onMouseEnter={handleMouseEnter}
       onMouseLeave={handleMouseLeave}
-      className="hidden md:block flex-1 min-w-0 border-l border-[var(--border)] pl-2 py-0.5 topic-scroll-viewport text-xs text-[var(--text-muted)]"
+      className="hidden md:block flex-1 min-w-0 border-l border-[var(--border)] pl-2 py-0.5 topic-scroll-viewport text-xs text-[var(--header-fg)]"
     >
       <span ref={trackRef} className={trackClass} style={trackStyle}>
         <LinkedText text={topic} networkId={networkId} />

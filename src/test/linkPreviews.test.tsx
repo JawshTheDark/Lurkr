@@ -50,7 +50,7 @@ describe('Link previews', () => {
   it('POSTs to /api/link-preview/resolve, parses previews array, and renders images and page cards', async () => {
     useConfigStore.setState({
       edition: 'standalone',
-      features: { linkPreviews: true, bouncer: true, dcc: false },
+      features: { linkPreviews: true, bouncer: true, dcc: false, markup: false },
       checked: true,
     });
     useSettingsStore.setState({
@@ -175,7 +175,7 @@ describe('Link previews', () => {
     act(() => {
       root!.render(React.createElement(MessageAttachments, { text: 'https://retry.example.org/page' }));
       useConfigStore.setState({
-        features: { linkPreviews: true, bouncer: false, dcc: false },
+        features: { linkPreviews: true, bouncer: false, dcc: false, markup: false },
         checked: true,
       });
       useSettingsStore.setState({
@@ -250,7 +250,7 @@ describe('Link previews', () => {
     // Once config & settings arrive asynchronously after backlog, loaded buffers auto-prime!
     act(() => {
       useConfigStore.setState({
-        features: { linkPreviews: true, bouncer: false, dcc: false },
+        features: { linkPreviews: true, bouncer: false, dcc: false, markup: false },
         checked: true,
       });
       useSettingsStore.setState({
@@ -291,7 +291,7 @@ describe('Link previews', () => {
 
     try {
       useConfigStore.setState({
-        features: { linkPreviews: true, bouncer: false, dcc: false },
+        features: { linkPreviews: true, bouncer: false, dcc: false, markup: false },
         checked: true,
       });
       useSettingsStore.setState({

@@ -198,6 +198,7 @@ describe('Relay / Janus bots & Lurker 2.7 parity', () => {
       nick: 'EyeBridge',
       marked: true,
       pattern: '',
+      source: '',
     });
 
     // /jitsi using instance jitsiUrl

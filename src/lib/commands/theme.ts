@@ -16,6 +16,8 @@ export type ThemeCommand =
   | { kind: 'delete'; name: string }
   | { kind: 'mode'; mode: 'single' | 'system' | null }
   | { kind: 'use'; slot: 'light' | 'dark'; name: string }
+  | { kind: 'export'; name: string | null }
+  | { kind: 'import' }
   | { kind: 'error'; message: string };
 
 const APPLY = new Set(['apply', 'switch', 'load']);
@@ -25,7 +27,8 @@ const LIST = new Set(['list', 'ls']);
 
 const USAGE =
   'usage: /theme [list] · /theme apply <name> · /theme save <name> · /theme delete <name> · ' +
-  '/theme mode [single|system] · /theme use <light|dark> <name>';
+  '/theme mode [single|system] · /theme use <light|dark> <name> · /theme export [name] · ' +
+  '/theme import';
 
 function stripQuotes(s: string): string {
   if (s.length >= 2) {
@@ -62,6 +65,9 @@ export function parseThemeCommand(argLine: string): ThemeCommand {
     if (SAVE.has(verb)) return { kind: 'save', name };
     return { kind: 'delete', name };
   }
+
+  if (verb === 'export') return { kind: 'export', name: restAfter(trimmed, 1) || null };
+  if (verb === 'import') return { kind: 'import' };
 
   if (verb === 'mode') {
     const arg = restAfter(trimmed, 1).toLowerCase();

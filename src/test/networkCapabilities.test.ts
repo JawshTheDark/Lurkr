@@ -243,6 +243,7 @@ describe('networkCapabilities inference & strict capability gating', () => {
             { mode: 'o', symbol: '@' },
             { mode: 'v', symbol: '+' },
           ],
+          statusmsg: '',
           list: 'beI',
           always: 'k',
           onSet: 'l',

@@ -643,6 +643,7 @@ describe('NOHIGHLIGHT ignore option & runtime enforcement', () => {
         'KICKS',
         'MODES',
         'TOPICS',
+        'CTCPS',
       ]);
 
       const noHlBtn = Array.from(subMenu.querySelectorAll('button')).find((b) =>

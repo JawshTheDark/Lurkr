@@ -15,13 +15,29 @@ import { useAliasesStore } from '../../stores/aliases';
 import { useConfigStore } from '../../stores/config';
 import { useDesktopUiStore } from '../../stores/desktopUi';
 import { useNickMetadataStore } from '../../stores/nickMetadata';
+import { useCategoriesStore, CATEGORY_NAME_MAX } from '../../stores/categories';
+import { useMergeBuffersStore } from '../../stores/mergeBuffers';
 import { isChannelTarget } from '../../shared/channels';
 import { resolveAliases } from '../../shared/aliases';
+import {
+  autoMarkupLevel,
+  markupLiterals,
+  outgoingMarkup,
+  type MarkupLevel,
+} from '../../shared/formatMarkup';
 import { jitsiRoomUrl } from '../../shared/jitsi';
 import { METADATA_COLOR_KEY, normalizeMetadataColor } from '../../shared/metadataKeys';
 import { parseIgnoreArgs } from '../../shared/parseIgnore';
+import { foldThemeName, THEME_NAME_MAX, themeNameError } from '../../shared/themePresets';
 import { resolveNickPalette, snapNickColorToPalette } from '../nickTheme';
-import { requestE2eKeyringExport } from '../e2eKeyring';
+import { isMergeable } from '../mergeBuffers';
+import {
+  downloadExport,
+  logExportSettled,
+  startLogExport,
+  type LogExportRequest,
+} from '../logExport';
+import { formatBytes } from '../../utils/formatBytes';
 import {
   ownMetadataRefusal,
   parseAvatarCommand,
@@ -31,9 +47,13 @@ import {
   parseTzCommand,
 } from './metadata';
 import { parseNickMetaCommand } from './nickMetadata';
+import { parseCategoryCommand, splitMoveArgs } from './category';
+import { parseExportScope, type ExportScope } from './export';
+import { parseFishCommand } from './fish';
 import { parseDccCommand } from './dcc';
 import { parseXdccCommand } from './xdcc';
 import { parseRelayCommand } from './relay';
+import { parseThemeCommand } from './theme';
 import { parseAliasArgs, aliasListLines } from './alias';
 import { parseRename } from './rename';
 import {
@@ -81,7 +101,7 @@ const CORE_SLASH_COMMANDS: SlashCommandDef[] = [
   { name: 'raw', args: '<command>', description: 'Send raw IRC line', category: 'general' },
   { name: 'quote', args: '<command>', description: 'Alias for /raw (send raw IRC line)', category: 'general' },
   { name: 'set', args: '<key> <value>', description: 'Change a setting', category: 'general' },
-  { name: 'theme', args: '<name|id>', description: 'Switch active theme', category: 'general' },
+  { name: 'theme', args: '[list|apply <name>|save <name>|delete <name>|mode [single|system]|use <light|dark> <name>|export [name]|import]', description: 'Manage or switch active theme', category: 'general' },
   { name: 'dcc', args: '<chat|send|close> ...', description: 'DCC chat or file transfer', category: 'general' },
   { name: 'xdcc', args: '<bot> <packs>', description: 'Queue XDCC pack request', category: 'general' },
   {
@@ -91,7 +111,9 @@ const CORE_SLASH_COMMANDS: SlashCommandDef[] = [
     category: 'general',
   },
   { name: 'unignore', args: '<id>', description: 'Remove an ignore rule', category: 'general' },
-  { name: 'relay', args: '[list|add <nick> [pattern]|remove <nick>]', description: 'Manage relay/Janus bridge bots on this network', category: 'network' },
+  { name: 'relay', args: '[list|add [-source <label>] <nick> [pattern]|remove <nick>]', description: 'Manage relay/Janus bridge bots on this network', category: 'network' },
+  { name: 'category', args: '[list|add <name>|rename <name> <new name>|remove <name>|order <name> <pos>|move [buffer] <name>|unmove [buffer]]', description: 'Manage custom sidebar categories', category: 'general' },
+  { name: 'cat', args: '[list|add <name>|rename <name> <new name>|remove <name>|order <name> <pos>|move [buffer] <name>|unmove [buffer]]', description: 'Alias for /category', category: 'general' },
   { name: 'alias', args: '[name [commands...]|-name]', description: 'List, define, or remove command aliases', category: 'general' },
   { name: 'unalias', args: '<name>', description: 'Remove a command alias', category: 'general' },
   { name: 'metadata', args: '<set|del|list|clear> ...', description: 'View or set IRCv3 metadata on your nick or target', category: 'general' },
@@ -100,8 +122,17 @@ const CORE_SLASH_COMMANDS: SlashCommandDef[] = [
   { name: 'color', args: '<#rrggbb|off>', description: 'Set or clear your IRCv3 nick color preference', category: 'general' },
   { name: 'tz', args: '<iana-zone|off>', description: 'Set or clear your IRCv3 time zone (e.g. Europe/Berlin)', category: 'general' },
   { name: 'nickmeta', args: '<nick> [name|avatar|color|tz|-field] [value]', description: 'Set or clear private local metadata overrides on a nick', category: 'general' },
-  { name: 'e2e', args: '<on|off|mode|handshake|accept|decline|revoke|unrevoke|reverify|rotate|forget|fp|status|list|autotrust|export|import|help> ...', description: 'Manage RPE2E channel encryption & keyring', category: 'channel' },
+  { name: 'setkey', args: '[#chan|nick] <key>', description: 'Set a FiSH (Blowfish) encryption key for this channel or peer', category: 'general' },
+  { name: 'delkey', args: '[#chan|nick]', description: 'Remove a FiSH key', category: 'general' },
+  { name: 'showkey', args: '[#chan|nick]', description: 'Show a FiSH key locally', category: 'general' },
+  { name: 'keyx', args: '[nick]', description: 'Exchange a FiSH DH1080 key with a peer', category: 'general' },
+  { name: 'format', args: '<text>', description: 'Say your text with *markdown* and $b tokens formatted', category: 'general' },
+  { name: 'f', args: '<text>', description: 'Alias for /format', category: 'general' },
+  { name: 'plain', args: '<text>', description: 'Say your text as typed without auto-formatting', category: 'general' },
+  { name: 'shrug', args: '[text]', description: 'Send text followed by ¯\\_(ツ)_/¯', category: 'general' },
   { name: 'say', args: '<text>', description: 'Send a plain chat message (useful in aliases)', category: 'general' },
+  { name: 'export', args: '[network|all]', description: 'Download chat logs as text', category: 'general' },
+  { name: 'merge', args: '[nick|#chan]', description: "Merge another buffer's history into this one", category: 'channel' },
   { name: 'jitsi', args: '[room]', description: 'Start a Jitsi Meet video call and post the link', category: 'general' },
   { name: 'rename', args: '[#chan] <#newname> [reason]', description: 'Rename an IRC channel (draft/channel-rename)', category: 'channel' },
   { name: 'connect', args: '[server [port] [remote]]', description: 'Connect current network or link IRC server (CONNECT)', category: 'network' },
@@ -128,6 +159,183 @@ export function pushLocalInfo(
     text,
     time: new Date().toISOString(),
   });
+}
+
+export function askedChatPayload(
+  networkId: number | null,
+  target: string,
+  text: string,
+  forcedLevel?: MarkupLevel,
+): { text: string; markup?: MarkupLevel } {
+  const level =
+    forcedLevel ??
+    autoMarkupLevel(useSettingsStore.getState().effective('input.auto_format'));
+  if (useConfigStore.getState().features.markup) {
+    return { text, markup: level };
+  }
+  const buf =
+    networkId != null ? useBuffersStore.getState().findByTarget(networkId, target) : undefined;
+  const literals =
+    level === 'spoiler' ? [] : markupLiterals((buf?.members ?? []).map((m) => m.nick));
+  return { text: outgoingMarkup(text, level, literals) };
+}
+
+async function runExportCommand(
+  scope: ExportScope,
+  networkId: number | null,
+  target: string,
+): Promise<void> {
+  const say = (line: string) => pushLocalInfo(networkId, target, line);
+  const buffers = useBuffersStore.getState();
+  let request: LogExportRequest;
+  if (scope === 'all') {
+    request = { scope };
+  } else if (networkId == null) {
+    say('export: nothing to export here. /export all takes every network.');
+    return;
+  } else if (scope === 'network') {
+    request = { scope, networkId };
+  } else {
+    const buf = buffers.findByTarget(networkId, target);
+    if (buf?.id == null) {
+      say('export: nothing to export in this buffer');
+      return;
+    }
+    request = { scope, bufferId: buf.id };
+  }
+  try {
+    const started = await startLogExport(request);
+    if ('empty' in started) {
+      say('export: nothing to export');
+      return;
+    }
+    if ('busy' in started) {
+      say(`export: still preparing ${started.busy.scopeLabel ?? 'another export'}`);
+      return;
+    }
+    const label = started.job.scopeLabel ?? 'logs';
+    say(`export: preparing ${label}…`);
+    const ended = await logExportSettled(started.job.id);
+    if (ended.id !== started.job.id) return;
+    if (ended.status === 'error' || ended.status === 'failed') {
+      say(`export: failed: ${ended.error || 'unknown error'}`);
+      return;
+    }
+    say(
+      `export: ${label} ready (${formatBytes(ended.byteSize || 0)}), kept 7 days in Settings › Data`,
+    );
+    downloadExport(ended.id);
+  } catch (err: any) {
+    say(`export: ${err?.message || 'could not start'}`);
+  }
+}
+
+function runCategoryCommand(
+  argLine: string,
+  networkId: number | null,
+  target: string,
+): boolean {
+  const categories = useCategoriesStore.getState();
+  const buffers = useBuffersStore.getState();
+  const cmd = parseCategoryCommand(argLine);
+  const reply = (msg: string) => pushLocalInfo(networkId, target, msg);
+  const fail = (msg: string) => {
+    reply(`/category: ${msg}`);
+    return true;
+  };
+  const sent = (ok: boolean, msg: string) => {
+    reply(ok ? msg : '/category: not connected to the server, nothing changed.');
+    return ok;
+  };
+  const named = (name: string) => categories.byName(name);
+  const missing = (name: string) => fail(`no category named "${name}". /category list`);
+  const bufferFor = (name: string | null): { networkId: number; target: string } | string => {
+    if (networkId == null) return 'run this from a buffer on the network, not here.';
+    if (name == null) {
+      return target.startsWith(':')
+        ? 'a server buffer stays with its network. Name a channel or a DM.'
+        : { networkId, target };
+    }
+    const buf = buffers.findByTarget(networkId, name);
+    if (!buf || buf.target.startsWith(':')) return `no open buffer named ${name} on this network.`;
+    return { networkId, target: buf.target };
+  };
+
+  if (cmd.kind === 'error') return fail(cmd.message);
+
+  if (cmd.kind === 'list') {
+    if (!categories.categories.length) {
+      reply('no categories yet. /category add <name>');
+      return true;
+    }
+    reply(`categories (${categories.categories.length}):`);
+    for (const c of categories.categories) {
+      const rows = c.buffers.map((b) => b.target).join(', ');
+      reply(`  ${c.name}${c.collapsed ? ' (folded)' : ''}${rows ? `  — ${rows}` : ''}`);
+    }
+    return true;
+  }
+
+  if (cmd.kind === 'add' || cmd.kind === 'rename') {
+    const name = cmd.kind === 'add' ? cmd.name : cmd.to;
+    if (name.length > CATEGORY_NAME_MAX) {
+      return fail(`a name is ${CATEGORY_NAME_MAX} characters at most.`);
+    }
+    const taken = named(name);
+    if (cmd.kind === 'add') {
+      if (taken) return fail(`there is already a category named "${taken.name}".`);
+      return sent(categories.create(name), `added category ${name}.`);
+    }
+    const from = named(cmd.name);
+    if (!from) return missing(cmd.name);
+    if (taken && taken.id !== from.id) {
+      return fail(`there is already a category named "${taken.name}".`);
+    }
+    return sent(categories.rename(from.id, name), `renamed ${from.name} to ${name}.`);
+  }
+
+  if (cmd.kind === 'remove') {
+    const category = named(cmd.name);
+    if (!category) return missing(cmd.name);
+    const n = category.buffers.length;
+    const back = n
+      ? ` Its ${n === 1 ? 'buffer is' : `${n} buffers are`} back under ${n === 1 ? 'its network' : 'their networks'}.`
+      : '';
+    return sent(categories.remove(category.id), `removed category ${category.name}.${back}`);
+  }
+
+  if (cmd.kind === 'order') {
+    const category = named(cmd.name);
+    if (!category) return missing(cmd.name);
+    const ids = categories.categories.map((c) => c.id).filter((id) => id !== category.id);
+    const at = Math.min(cmd.position, ids.length + 1);
+    ids.splice(at - 1, 0, category.id);
+    return sent(categories.reorder(ids), `moved ${category.name} to position ${at}.`);
+  }
+
+  if (cmd.kind === 'move') {
+    const { buffer, category: name } = splitMoveArgs(cmd.words, (n) => !!named(n));
+    const category = named(name);
+    if (!category) return fail(`no category named "${name}". /category add ${name}`);
+    const buf = bufferFor(buffer);
+    if (typeof buf === 'string') return fail(buf);
+    if (categories.categoryOf(buf.networkId, buf.target)?.id === category.id) {
+      return fail(`${buf.target} is already in ${category.name}.`);
+    }
+    return sent(
+      categories.place(buf.networkId, buf.target, category.id),
+      `moved ${buf.target} to ${category.name}.`,
+    );
+  }
+
+  const buf = bufferFor(cmd.buffer);
+  if (typeof buf === 'string') return fail(buf);
+  const from = categories.categoryOf(buf.networkId, buf.target);
+  if (!from) return fail(`${buf.target} is not in a category.`);
+  return sent(
+    categories.place(buf.networkId, buf.target, null),
+    `took ${buf.target} out of ${from.name}.`,
+  );
 }
 
 export async function dispatchSlashCommand(
@@ -233,7 +441,7 @@ export async function dispatchSlashCommand(
           type: 'send',
           networkId: nid,
           target: nick,
-          text: msg,
+          ...askedChatPayload(nid, target, msg),
         });
         if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       }
@@ -248,7 +456,7 @@ export async function dispatchSlashCommand(
         type: 'action',
         networkId: nid,
         target,
-        text: rest,
+        ...askedChatPayload(nid, target, rest),
         ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
@@ -263,7 +471,12 @@ export async function dispatchSlashCommand(
         pushLocalInfo(nid, target, 'Usage: /notice <target> <message>');
         return true;
       }
-      const ack = await socketSendWithAck({ type: 'notice', networkId: nid, target: to, text: msg });
+      const ack = await socketSendWithAck({
+        type: 'notice',
+        networkId: nid,
+        target: to,
+        ...askedChatPayload(nid, target, msg),
+      });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
     }
@@ -469,25 +682,128 @@ export async function dispatchSlashCommand(
       return true;
     }
     case 'theme': {
-      if (!rest) {
-        const themes = useThemesStore.getState().all();
-        pushLocalInfo(
-          networkId,
-          target,
-          `Available themes: ${themes.map((t: any) => `${t.name} (${t.id})`).join(', ')}`,
+      const themes = useThemesStore.getState();
+      const settings = useSettingsStore.getState();
+      const list = themes.all();
+      const findTheme = (q: string) => {
+        const folded = foldThemeName(q);
+        return list.find(
+          (t) =>
+            String(t.id).toLowerCase() === q.toLowerCase() || foldThemeName(t.name) === folded,
+        );
+      };
+      const firstWord = (parts[0] || '').toLowerCase();
+      const KNOWN_VERBS = new Set([
+        'list',
+        'ls',
+        'apply',
+        'switch',
+        'load',
+        'save',
+        'delete',
+        'del',
+        'remove',
+        'rm',
+        'mode',
+        'use',
+        'export',
+        'import',
+      ]);
+      const parsed =
+        rest && !KNOWN_VERBS.has(firstWord)
+          ? ({ kind: 'apply', name: rest } as const)
+          : parseThemeCommand(rest);
+      const reply = (msg: string) => pushLocalInfo(networkId, target, msg);
+
+      if (parsed.kind === 'error') {
+        reply(parsed.message);
+        return true;
+      }
+      if (parsed.kind === 'list') {
+        const curId = themes.activeThemeId();
+        reply(
+          `Available themes: ${list.map((t) => `${t.id === curId ? `*${t.name}*` : t.name} (${t.id})`).join(', ')}`,
         );
         return true;
       }
-      const themes = useThemesStore.getState().all();
-      const match = themes.find(
-        (t: any) => t.id.toLowerCase() === rest.toLowerCase() || t.name.toLowerCase() === rest.toLowerCase(),
-      );
-      if (!match) {
-        pushLocalInfo(networkId, target, `Unknown theme: ${rest}`);
+      if (parsed.kind === 'apply') {
+        const match = findTheme(parsed.name);
+        if (!match) {
+          reply(`Unknown theme: ${parsed.name}`);
+          return true;
+        }
+        await themes.applyTheme(String(match.id));
+        reply(`Applied theme: ${match.name}`);
         return true;
       }
-      await useThemesStore.getState().applyTheme(match.id);
-      pushLocalInfo(networkId, target, `Applied theme: ${match.name}`);
+      if (parsed.kind === 'save') {
+        const nameErr = themeNameError(parsed.name);
+        if (nameErr) {
+          reply(`/theme save: ${nameErr}`);
+          return true;
+        }
+        if (parsed.name.length > THEME_NAME_MAX) {
+          reply(`/theme save: name is ${THEME_NAME_MAX} characters at most`);
+          return true;
+        }
+        const existing = list.find((t) => !t.builtin && foldThemeName(t.name) === foldThemeName(parsed.name));
+        if (existing) {
+          await themes.update(Number(existing.id), { values: themes.snapshotCurrent() });
+          reply(`Updated saved theme: ${existing.name}`);
+          return true;
+        }
+        const created = await themes.create(parsed.name, themes.snapshotCurrent());
+        reply(`Saved theme: ${created.name}`);
+        return true;
+      }
+      if (parsed.kind === 'delete') {
+        const match = findTheme(parsed.name);
+        if (!match) {
+          reply(`Unknown theme: ${parsed.name}`);
+          return true;
+        }
+        if (match.builtin) {
+          reply(`/theme delete: cannot delete built-in theme ${match.name}`);
+          return true;
+        }
+        await themes.remove(Number(match.id));
+        reply(`Deleted theme ${match.name}`);
+        return true;
+      }
+      if (parsed.kind === 'export') {
+        const match = parsed.name === null ? null : findTheme(parsed.name);
+        if (parsed.name !== null && !match) {
+          reply(`/theme: no theme named "${parsed.name}" — /theme lists them`);
+          return true;
+        }
+        const { file, problem } = themes.exportTheme(match ?? null);
+        reply(`Saved ${file}.${problem ? ` It will not import as it is: ${problem}` : ''}`);
+        return true;
+      }
+      if (parsed.kind === 'import') {
+        useDesktopUiStore.getState().requestThemeImport(networkId, target);
+        return true;
+      }
+      if (parsed.kind === 'mode') {
+        if (parsed.mode === null) {
+          reply(`look.theme.mode = ${String(settings.effective('look.theme.mode') ?? 'single')}`);
+          return true;
+        }
+        await settings.setValue('look.theme.mode', parsed.mode);
+        reply(`Set look.theme.mode = ${parsed.mode}`);
+        return true;
+      }
+      if (parsed.kind === 'use') {
+        const match = findTheme(parsed.name);
+        if (!match) {
+          reply(`Unknown theme: ${parsed.name}`);
+          return true;
+        }
+        const key = parsed.slot === 'light' ? 'look.theme.light' : 'look.theme.dark';
+        await settings.setValue(key, String(match.id));
+        reply(`Set ${key} = ${match.name}`);
+        return true;
+      }
       return true;
     }
     case 'ignore': {
@@ -621,20 +937,29 @@ export async function dispatchSlashCommand(
           pushLocalInfo(
             nid,
             target,
-            'No relay bots marked on this network. Use /relay add <nick> [pattern] or right-click a bot nick.',
+            'No relay bots marked on this network. Use /relay add [-source <label>] <nick> [pattern] or right-click a bot nick.',
           );
           return true;
         }
-        const lines = list.map((b) => `  ${b.nick}${b.pattern ? ` — ${b.pattern}` : ''}`);
+        const lines = list.map((b) => {
+          const detail = [b.source && `source: ${b.source}`, b.pattern].filter(Boolean).join(' · ');
+          return `  ${b.nick}${detail ? ` — ${detail}` : ''}`;
+        });
         pushLocalInfo(nid, target, `Relay bots (${list.length}):\n${lines.join('\n')}`);
         return true;
       }
       if (parsed.kind === 'add') {
-        relayStore.setRelay(nid, parsed.nick, true, parsed.pattern);
+        relayStore.setRelay(nid, parsed.nick, true, parsed.pattern, parsed.source);
+        const detail = [
+          parsed.source && `source: ${parsed.source}`,
+          parsed.pattern && `pattern: ${parsed.pattern}`,
+        ]
+          .filter(Boolean)
+          .join(', ');
         pushLocalInfo(
           nid,
           target,
-          `Marked ${parsed.nick} as a relay bot${parsed.pattern ? ` (pattern: ${parsed.pattern})` : ''}.`,
+          `Marked ${parsed.nick} as a relay bot${detail ? ` (${detail})` : ''}.`,
         );
         return true;
       }
@@ -678,19 +1003,38 @@ export async function dispatchSlashCommand(
       }
       return true;
     }
-    case 'say': {
+    case 'say':
+    case 'format':
+    case 'f':
+    case 'plain': {
       const nid = requireNet();
       if (nid == null) return true;
       const body = rest.trim();
       if (!body) {
-        pushLocalInfo(nid, target, 'Usage: /say <text>');
+        pushLocalInfo(nid, target, `Usage: /${cmd} <text>`);
         return true;
       }
+      const forcedLevel: MarkupLevel | undefined =
+        cmd === 'plain' ? 'spoiler' : cmd === 'format' || cmd === 'f' ? 'all' : undefined;
       const ack = await socketSendWithAck({
         type: 'send',
         networkId: nid,
         target,
-        text: body,
+        ...askedChatPayload(nid, target, body, forcedLevel),
+        ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
+      });
+      if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
+      return true;
+    }
+    case 'shrug': {
+      const nid = requireNet();
+      if (nid == null) return true;
+      const shrugText = rest.trim() ? `${rest.trim()} ¯\\_(ツ)_/¯` : '¯\\_(ツ)_/¯';
+      const ack = await socketSendWithAck({
+        type: 'send',
+        networkId: nid,
+        target,
+        ...askedChatPayload(nid, target, shrugText),
         ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
@@ -810,23 +1154,55 @@ export async function dispatchSlashCommand(
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
     }
-    case 'e2e': {
+    case 'category':
+    case 'cat':
+      runCategoryCommand(rest, networkId, target);
+      return true;
+    case 'export': {
+      const scope = parseExportScope(rest);
+      if (!scope) {
+        pushLocalInfo(networkId, target, 'usage: /export [network|all]');
+        return true;
+      }
+      void runExportCommand(scope, networkId, target);
+      return true;
+    }
+    case 'merge': {
+      const nid = networkId;
+      const buf = nid != null ? buffers.findByTarget(nid, target) : null;
+      useMergeBuffersStore.getState().openPrompt({
+        networkId: nid,
+        intoId: buf && isMergeable(buf) ? buf.id : null,
+        fromName: rest.trim(),
+      });
+      return true;
+    }
+    case 'setkey':
+    case 'delkey':
+    case 'showkey':
+    case 'keyx': {
       const nid = requireNet();
       if (nid == null) return true;
-      const sub = (parts[0] || '').toLowerCase();
-      if (sub === 'export') {
-        if (!requestE2eKeyringExport(nid)) {
-          pushLocalInfo(nid, target, '/e2e export: not connected to the Lurker server.');
-        }
+      const here = buffers.findByTarget(nid, target);
+      const parsed = parseFishCommand(
+        cmd,
+        rest,
+        here && (here.kind === 'channel' || here.kind === 'dm') ? target : null,
+      );
+      if (!parsed.ok) {
+        pushLocalInfo(nid, target, parsed.usage);
         return true;
       }
-      if (sub === 'import') {
-        useDesktopUiStore.getState().requestE2eImport(nid);
-        return true;
-      }
-      const sent = socketSend({ type: 'e2e', networkId: nid, target, args: rest });
+      const sent = socketSend({
+        type: 'fish',
+        action: parsed.action,
+        networkId: nid,
+        target: parsed.target,
+        issuingTarget: target,
+        ...(parsed.key ? { key: parsed.key } : {}),
+      });
       if (!sent) {
-        pushLocalInfo(nid, target, '/e2e: not connected to the Lurker server.');
+        pushLocalInfo(nid, target, `/${cmd}: not connected to the Lurker server.`);
       }
       return true;
     }

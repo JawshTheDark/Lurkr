@@ -11,17 +11,17 @@ import { bufferClosed, applyBufferRenamed } from '../lib/bufferLifecycle';
 import { previewableEventTexts } from '../utils/previewEvents';
 import { makeClientId } from '../utils/clientId';
 import { primePreviews } from '../hooks/useLinkPreview';
-import { notifyForEvent } from './notifier';
+import { notifyForEvent, playSound } from './notifier';
 import { useAuthStore } from '../stores/auth';
 import { useAvatarSetsStore } from '../stores/avatarSets';
 import { useBookmarksStore } from '../stores/bookmarks';
 import {
   useBuffersStore,
-  newestHeldId,
   resetNamesAsked,
   clearNamesAskedForChannel,
   clearNamesAskedForNetwork,
 } from '../stores/buffers';
+import { useCategoriesStore, type Category, type SectionFolds } from '../stores/categories';
 import { useChanlistStore } from '../stores/chanlist';
 import { useChannelNotifyStore } from '../stores/channelNotify';
 import { useConfigStore } from '../stores/config';
@@ -29,6 +29,7 @@ import { useDataExportStore } from '../stores/dataExport';
 import { useDccStore } from '../stores/dcc';
 import { useDraftStore } from '../stores/drafts';
 import { useFavoritesStore } from '../stores/favorites';
+import { useFishTargetsStore } from '../stores/fishTargets';
 import { useHighlightRulesStore } from '../stores/highlightRules';
 import { useHighlightsStore } from '../stores/highlights';
 import { useIgnoresStore } from '../stores/ignores';
@@ -36,7 +37,6 @@ import { useInputHistoryStore } from '../stores/inputHistory';
 import { useNetworksStore } from '../stores/networks';
 import { useNickMetadataStore } from '../stores/nickMetadata';
 import { useNickNotesStore } from '../stores/nickNotes';
-import { downloadTextFile } from '../utils/download';
 import { useNicklistCollapseStore } from '../stores/nicklistCollapse';
 import { usePinsStore } from '../stores/pins';
 import { useReactionsStore } from '../stores/reactions';
@@ -44,14 +44,18 @@ import { useRedactionsStore } from '../stores/redactions';
 import { useRelayBotsStore } from '../stores/relayBots';
 import { useSettingsStore } from '../stores/settings';
 import { useThemesStore } from '../stores/themes';
-import { useThreadsStore } from '../stores/threads';
 import { useToastsStore } from '../stores/toasts';
 import { useUploadsStore } from '../stores/uploads';
 import { useWhoisStore } from '../stores/whois';
 import { useAliasesStore } from '../stores/aliases';
-import { useE2eChannelsStore } from '../stores/e2eChannels';
 
 type AckResolver = (result: AckResult) => void;
+
+export interface SocketConnectionState {
+  connected: boolean;
+  everConnected: boolean;
+  openFailures: number;
+}
 
 const PROTOCOL_VERSION = 2;
 const RECONNECT_BASE_MS = 1000;
@@ -60,6 +64,8 @@ const RECONNECT_STABLE_MS = 60_000;
 const ACK_TIMEOUT_MS = 8000;
 const HIDDEN_RESNAPSHOT_MS = 30_000;
 const LIVENESS_PROBE_TIMEOUT_MS = 10_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const BACKGROUND_LOSS_GRACE_MS = 15_000;
 
 let socket: WebSocket | null = null;
 let socketListeners: AbortController | null = null;
@@ -68,9 +74,26 @@ let reconnectAttempts = 0;
 let socketOpenedAt: number | null = null;
 let hiddenSince: number | null = null;
 let visibilityWired = false;
+let connectTimer: ReturnType<typeof setTimeout> | null = null;
+let socketStartedHidden = false;
+let socketOpenedVisible = false;
+let socketReturnedAt: number | null = null;
+let lastLossInBackground = false;
 let livenessProbeTimer: ReturnType<typeof setTimeout> | null = null;
-let lastMessageAt = 0;
+let pendingProbe: { socket: WebSocket; answered: boolean } | null = null;
 let isConnected = false;
+let hasEverConnected = false;
+let consecutiveOpenFailures = 0;
+let connectionSnapshot: SocketConnectionState = {
+  connected: false,
+  everConnected: false,
+  openFailures: 0,
+};
+const SERVER_SNAPSHOT: SocketConnectionState = {
+  connected: false,
+  everConnected: false,
+  openFailures: 0,
+};
 
 const connectedListeners = new Set<() => void>();
 const openHandlers = new Set<() => void>();
@@ -80,14 +103,39 @@ const dccOfferToasts = new Map<string, number>();
 const serverHistoryDepth = new Map<number, number>();
 const serverVersionProbeSent = new Set<number>();
 
+function notifyConnectionListeners(): void {
+  connectionSnapshot = {
+    connected: isConnected,
+    everConnected: hasEverConnected,
+    openFailures: consecutiveOpenFailures,
+  };
+  for (const l of connectedListeners) l();
+}
+
 function setConnected(val: boolean): void {
   if (isConnected === val) return;
   isConnected = val;
-  for (const l of connectedListeners) l();
+  notifyConnectionListeners();
+}
+
+function setEverConnected(val: boolean): void {
+  if (hasEverConnected === val) return;
+  hasEverConnected = val;
+  notifyConnectionListeners();
+}
+
+function setOpenFailures(val: number): void {
+  if (consecutiveOpenFailures === val) return;
+  consecutiveOpenFailures = val;
+  notifyConnectionListeners();
 }
 
 export function getSocketConnected(): boolean {
   return isConnected;
+}
+
+export function getConnectionState(): SocketConnectionState {
+  return connectionSnapshot;
 }
 
 export function useSocketConnected(): boolean {
@@ -98,6 +146,17 @@ export function useSocketConnected(): boolean {
     },
     getSocketConnected,
     () => false,
+  );
+}
+
+export function useConnectionState(): SocketConnectionState {
+  return useSyncExternalStore(
+    (cb) => {
+      connectedListeners.add(cb);
+      return () => connectedListeners.delete(cb);
+    },
+    getConnectionState,
+    () => SERVER_SNAPSHOT,
   );
 }
 
@@ -151,17 +210,106 @@ function retireStaleDccOfferToasts(snapshot: any[]): void {
   }
 }
 
-function armLivenessProbe(): void {
+function pageHidden(): boolean {
+  return typeof document !== 'undefined' && document.hidden;
+}
+
+function socketLostInBackground(): boolean {
+  if (socketOpenedAt === null || !socketOpenedVisible) return false;
+  if (pageHidden()) return true;
+  return socketReturnedAt !== null && Date.now() - socketReturnedAt <= BACKGROUND_LOSS_GRACE_MS;
+}
+
+function clearConnectTimer(): void {
+  if (connectTimer) {
+    clearTimeout(connectTimer);
+    connectTimer = null;
+  }
+}
+
+function armLivenessProbe(fresh = false): void {
   if (!socket || socket.readyState !== WebSocket.OPEN) return;
-  const probed = socket;
-  const sentAt = Date.now();
+  if (!fresh && livenessProbeTimer && pendingProbe?.socket === socket && !pendingProbe.answered) {
+    return;
+  }
+  const probe = { socket, answered: false };
+  pendingProbe = probe;
   if (livenessProbeTimer) clearTimeout(livenessProbeTimer);
   livenessProbeTimer = setTimeout(() => {
     livenessProbeTimer = null;
-    if (socket === probed && socket.readyState === WebSocket.OPEN && lastMessageAt < sentAt) {
-      socket.close();
+    if (pendingProbe === probe) pendingProbe = null;
+    if (pageHidden()) return;
+    if (socket === probe.socket && socket.readyState === WebSocket.OPEN && !probe.answered) {
+      abandonDeadSocket();
     }
   }, LIVENESS_PROBE_TIMEOUT_MS);
+}
+
+type SocketLoss = { lostInBackground: boolean; livedMs: number };
+
+function countLoss({ lostInBackground, livedMs }: SocketLoss): void {
+  reconnectAttempts =
+    livedMs >= RECONNECT_STABLE_MS || lostInBackground ? 0 : reconnectAttempts + 1;
+}
+
+function retireSocket(closeSocket = true): SocketLoss {
+  const lostInBackground = socketLostInBackground();
+  const livedMs = socketOpenedAt === null ? 0 : Date.now() - socketOpenedAt;
+  const online = typeof navigator === 'undefined' || navigator.onLine !== false;
+  if (
+    socket &&
+    socketOpenedAt === null &&
+    !hasEverConnected &&
+    !socketStartedHidden &&
+    !pageHidden() &&
+    online
+  ) {
+    setOpenFailures(consecutiveOpenFailures + 1);
+  }
+  if (socketOpenedAt !== null) lastLossInBackground = lostInBackground;
+  else if (!pageHidden()) lastLossInBackground = false;
+  socketOpenedAt = null;
+  socketListeners?.abort();
+  socketListeners = null;
+  if (closeSocket && socket) {
+    try {
+      socket.close();
+    } catch {
+      /* ignore */
+    }
+  }
+  socket = null;
+  setConnected(false);
+  clearConnectTimer();
+  if (livenessProbeTimer) {
+    clearTimeout(livenessProbeTimer);
+    livenessProbeTimer = null;
+  }
+  pendingProbe = null;
+  failAllPendingAcks('connection closed');
+  try {
+    useBuffersStore.getState().failInFlightHistory();
+  } catch {
+    /* ignore */
+  }
+  return { lostInBackground, livedMs };
+}
+
+function scheduleReconnect(loss: SocketLoss): void {
+  countLoss(loss);
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = setTimeout(
+    () => {
+      reconnectTimer = null;
+      connectSocket();
+    },
+    loss.lostInBackground && !pageHidden() ? 0 : nextReconnectDelay(),
+  );
+}
+
+function abandonDeadSocket(): void {
+  const loss = retireSocket();
+  if (useAuthStore.getState().user) scheduleReconnect(loss);
 }
 
 function primeEventPreviews(
@@ -188,7 +336,7 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
   usePinsStore.getState().applySnapshot(snapshot);
   useNicklistCollapseStore.getState().applySnapshot(snapshot);
   useChannelNotifyStore.getState().applySnapshot(snapshot);
-  useE2eChannelsStore.getState().applySnapshot(snapshot);
+  useFishTargetsStore.getState().applySnapshot(snapshot);
   useIgnoresStore.getState().applySnapshot(snapshot, globalIgnores);
   useNickMetadataStore.getState().applySnapshot(snapshot);
   useNickNotesStore.getState().applySnapshot(snapshot);
@@ -330,9 +478,6 @@ function handleIrcEvent(event: any): void {
       const res = takeLive(event);
       isNews = res.news;
       if (res.news) {
-        if (event.replyTo?.root) {
-          useThreadsStore.getState().applyLiveEvent(event);
-        }
         if (event.target && event.nick && event.networkId != null) {
           buffers.recordSpeaker(event.networkId, event.target, event.nick, Date.now());
         }
@@ -355,6 +500,7 @@ function handleIrcEvent(event: any): void {
             kind: effectiveMatch ? 'highlight' : 'dm',
             networkId: event.networkId,
             target: event.target,
+            ...(event.bufferId != null ? { bufferId: event.bufferId } : {}),
             nick: event.nick,
             type: event.type,
             text: event.text,
@@ -402,6 +548,9 @@ function handleIrcEvent(event: any): void {
         if (networks.isOwnNick(event.networkId, event.kicked)) {
           buffers.setJoined(event.networkId, event.target, false);
         }
+      }
+      if (res.news && !event.replay && event.notify) {
+        notifyForEvent(event);
       }
       break;
     }
@@ -454,6 +603,9 @@ function handleIrcEvent(event: any): void {
       break;
     case 'mode-spec':
       networks.applyModeSpec(event);
+      break;
+    case 'casemapping':
+      networks.applyCasemapping(event.networkId, event.casemapping ?? null);
       break;
     case 'react-support':
       networks.applyReactSupport(event);
@@ -637,9 +789,45 @@ function handleIrcEvent(event: any): void {
         );
       }
       break;
-    case 'peer-presence':
+    case 'peer-presence': {
+      const prevPeerState =
+        networks.states[event.networkId]?.peerPresence?.[String(event.nick || '').toLowerCase()]
+          ?.state ?? null;
       networks.applyPeerPresence(event.networkId, event.nick, event);
+      if (
+        event.state === 'online' &&
+        prevPeerState === 'offline' &&
+        typeof document !== 'undefined' &&
+        event.nick
+      ) {
+        const nick = String(event.nick);
+        const settings = useSettingsStore.getState();
+        if (
+          useFavoritesStore.getState().isFavorite(event.networkId, nick) &&
+          settings.effective('notifications.friend_online.enabled') !== false
+        ) {
+          const hidden = document.visibilityState === 'hidden';
+          if (!hidden) {
+            toasts.push({
+              kind: 'notify',
+              title: `${nick} came online`,
+              body: '',
+              networkId: event.networkId,
+              target: nick,
+            });
+          }
+          const legacySoundOff = settings.effective('notifications.sound.enabled') === false;
+          const soundOn =
+            !legacySoundOff &&
+            settings.effective('notifications.friend_online.sound.enabled') !== false;
+          const bgAllowed = !hidden || settings.effective('notifications.background_tab.sound') === true;
+          if (soundOn && bgAllowed) {
+            playSound(settings.effective('notifications.friend_online.sound.volume'));
+          }
+        }
+      }
       break;
+    }
     case 'system':
     case 'dcc':
       takeLive(event);
@@ -718,21 +906,27 @@ function handleMessage(raw: string): void {
     return;
   }
   if (!payload || typeof payload !== 'object') return;
-  lastMessageAt = Date.now();
+  if (payload.kind === 'pong') return;
 
   const buffers = useBuffersStore.getState();
   const networks = useNetworksStore.getState();
 
   if (payload.kind === 'snapshot') {
     applySnapshot(payload.networks || [], payload.globalIgnores || []);
+    void useDataExportStore.getState().resync();
     if (typeof payload.cursor === 'number') {
       trackSeenId(payload.cursor);
     }
     if (Array.isArray(payload.favorites)) {
       useFavoritesStore.getState().apply(payload.favorites);
     }
-    if (Array.isArray(payload.threads)) {
-      useThreadsStore.getState().applyFollowed(payload.threads);
+    if (Array.isArray(payload.categories)) {
+      useCategoriesStore
+        .getState()
+        .apply(
+          payload.categories as Category[],
+          payload.sections as SectionFolds | undefined,
+        );
     }
     if (Array.isArray(payload.drafts)) {
       useDraftStore.getState().seed(payload.drafts);
@@ -856,8 +1050,28 @@ function handleMessage(raw: string): void {
     return;
   }
 
-  if (payload.kind === 'e2e-channels-changed') {
-    useE2eChannelsStore.getState().applyChange(payload.networkId, payload.channels);
+  if (payload.kind === 'fish-targets-changed') {
+    useFishTargetsStore.getState().applyChange(payload.networkId, payload.targets);
+    return;
+  }
+
+  if (payload.kind === 'categories-changed') {
+    useCategoriesStore
+      .getState()
+      .apply(
+        (payload.categories as Category[]) || [],
+        payload.sections as SectionFolds | undefined,
+      );
+    return;
+  }
+
+  if (payload.kind === 'network-collapsed-changed') {
+    useNetworksStore.getState().applyCollapsed(Number(payload.networkId), !!payload.collapsed);
+    return;
+  }
+
+  if (payload.kind === 'network-hide-muted-changed') {
+    useNetworksStore.getState().applyHideMuted(Number(payload.networkId), !!payload.hideMuted);
     return;
   }
 
@@ -918,47 +1132,6 @@ function handleMessage(raw: string): void {
 
   if (payload.kind === 'chanlist-result') {
     useChanlistStore.getState().applyResult(payload);
-    return;
-  }
-
-  if (payload.kind === 'e2eExport') {
-    if (payload.ok && typeof payload.json === 'string') {
-      const stamp = new Date().toISOString().slice(0, 10);
-      downloadTextFile(`lurker-e2e-keyring-${stamp}.json`, payload.json);
-      const c = (payload.counts as Record<string, number>) || {};
-      useToastsStore.getState().push({
-        kind: 'info',
-        title: 'E2E keyring exported',
-        body: `Saved ${c.peers ?? 0} peer(s), ${c.incoming ?? 0} session(s). Keep this file private — it contains your private key.`,
-      });
-    } else {
-      useToastsStore.getState().push({
-        kind: 'error',
-        title: 'E2E export failed',
-        body: String(payload.reason ?? 'unknown error'),
-      });
-    }
-    return;
-  }
-
-  if (payload.kind === 'e2eImport') {
-    if (payload.ok) {
-      const c = (payload.counts as Record<string, number>) || {};
-      const idNote = payload.identityChanged
-        ? ' Your account identity changed — peers will need to reverify you.'
-        : '';
-      useToastsStore.getState().push({
-        kind: payload.identityChanged ? 'warn' : 'info',
-        title: 'E2E keyring imported',
-        body: `Replaced with ${c.peers ?? 0} peer(s), ${c.incoming ?? 0} session(s).${idNote}`,
-      });
-    } else {
-      useToastsStore.getState().push({
-        kind: 'error',
-        title: 'E2E import failed',
-        body: String(payload.reason ?? 'unknown error'),
-      });
-    }
     return;
   }
 
@@ -1034,6 +1207,7 @@ function handleMessage(raw: string): void {
         Array.isArray(payload.bots) ? payload.bots : payload.nick,
         !!payload.marked,
         payload.pattern || '',
+        payload.source || '',
       );
     return;
   }
@@ -1074,21 +1248,6 @@ function handleMessage(raw: string): void {
     return;
   }
 
-  if (payload.kind === 'thread') {
-    useThreadsStore.getState().applyThread(payload);
-    return;
-  }
-
-  if (payload.kind === 'threads') {
-    useThreadsStore.getState().applyThreads(payload);
-    return;
-  }
-
-  if (payload.kind === 'threads-changed') {
-    useThreadsStore.getState().applyFollowed(payload.threads || []);
-    return;
-  }
-
   if (payload.kind === 'bookmark-updated') {
     useBookmarksStore.getState().applyRemote(payload);
     return;
@@ -1118,6 +1277,11 @@ function handleMessage(raw: string): void {
 
   if (payload.kind === 'export') {
     if (payload.job) useDataExportStore.getState().applyFrame(payload.job);
+    return;
+  }
+
+  if (payload.kind === 'log-export') {
+    if (payload.job) useDataExportStore.getState().applyLogs(payload.job);
     return;
   }
 
@@ -1201,16 +1365,43 @@ function reprimeAllLoadedBuffers(): void {
       primeEventPreviews(buf.messages, buf.networkId, buf.target);
     }
   }
-  const threadView = useThreadsStore.getState().view;
-  if (threadView) {
-    const threadEvents = [
-      ...(threadView.root ? [threadView.root] : []),
-      ...threadView.replies,
-    ];
-    if (threadEvents.length > 0) {
-      primeEventPreviews(threadEvents, threadView.networkId, threadView.target);
-    }
+}
+
+function probeSocket(): void {
+  if (send({ type: 'ping' })) armLivenessProbe(true);
+}
+
+function refreshSnapshot(): void {
+  if (socket && socket.readyState === WebSocket.OPEN) {
+    send({ type: 'snapshot' });
+    armLivenessProbe(true);
+    return;
   }
+  reconnectNow();
+}
+
+function reconnectNow(): void {
+  if (socket) {
+    if (socket.readyState === WebSocket.OPEN || socketOpenedAt !== null) return;
+    if (!socketStartedHidden) return;
+    socketListeners?.abort();
+    socketListeners = null;
+    try {
+      socket.close();
+    } catch {
+      /* ignore */
+    }
+    socket = null;
+    clearConnectTimer();
+  } else if (!reconnectTimer) {
+    return;
+  }
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+  if (lastLossInBackground) reconnectAttempts = 0;
+  connectSocket();
 }
 
 function wirePreviewToggleReprime(): void {
@@ -1236,18 +1427,29 @@ function wireVisibility(): void {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') {
       hiddenSince = Date.now();
-    } else {
-      const elapsed = hiddenSince ? Date.now() - hiddenSince : 0;
-      hiddenSince = null;
-      if (elapsed > HIDDEN_RESNAPSHOT_MS && socket && socket.readyState === WebSocket.OPEN) {
-        send({ type: 'snapshot' });
-        armLivenessProbe();
-      }
+      return;
     }
+    const elapsed = hiddenSince ? Date.now() - hiddenSince : 0;
+    hiddenSince = null;
+    if (socket) socketReturnedAt = Date.now();
+    if (socket && socket.readyState === WebSocket.OPEN) {
+      if (elapsed > HIDDEN_RESNAPSHOT_MS) refreshSnapshot();
+      else probeSocket();
+      return;
+    }
+    reconnectNow();
   });
+  if (typeof window !== 'undefined') {
+    window.addEventListener('online', () => {
+      if (!pageHidden()) reconnectNow();
+    });
+  }
 }
 
 export function connectSocket(): void {
+  if (socket && (socket.readyState === WebSocket.CLOSING || socket.readyState === WebSocket.CLOSED)) {
+    countLoss(retireSocket());
+  }
   if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
     return;
   }
@@ -1265,13 +1467,30 @@ export function connectSocket(): void {
   socketListeners = ac;
   const ws = new WebSocket(wsUrl());
   socket = ws;
+  const attempt = ws;
+  socketStartedHidden = pageHidden();
+  clearConnectTimer();
+  connectTimer = setTimeout(() => {
+    connectTimer = null;
+    if (socket === attempt && attempt.readyState === WebSocket.CONNECTING) {
+      try {
+        attempt.close();
+      } catch {
+        /* ignore */
+      }
+    }
+  }, CONNECT_TIMEOUT_MS);
 
   ws.addEventListener(
     'open',
     () => {
       socketOpenedAt = Date.now();
-      lastMessageAt = Date.now();
       setConnected(true);
+      setEverConnected(true);
+      setOpenFailures(0);
+      clearConnectTimer();
+      socketOpenedVisible = !pageHidden();
+      socketReturnedAt = null;
       for (const h of openHandlers) {
         try {
           h();
@@ -1279,7 +1498,6 @@ export function connectSocket(): void {
           /* ignore */
         }
       }
-      // Ensure active buffer is hydrated if needed
       const active = useBuffersStore.getState().active();
       if (active && (active.unseeded || active.pendingRefetch)) {
         useBuffersStore.getState().reattachToLive(active.networkId, active.target);
@@ -1291,6 +1509,7 @@ export function connectSocket(): void {
   ws.addEventListener(
     'message',
     (e) => {
+      if (pendingProbe) pendingProbe.answered = true;
       if (typeof e.data === 'string') handleMessage(e.data);
     },
     { signal: ac.signal },
@@ -1299,31 +1518,15 @@ export function connectSocket(): void {
   ws.addEventListener(
     'close',
     (e) => {
-      if (livenessProbeTimer) {
-        clearTimeout(livenessProbeTimer);
-        livenessProbeTimer = null;
-      }
-      setConnected(false);
-      socket = null;
-      failAllPendingAcks('connection closed');
-      useBuffersStore.getState().failInFlightHistory();
+      const loss = retireSocket(false);
 
       if (e.code === WS_CLOSE_SESSION_REVOKED) {
         void useAuthStore.getState().logout();
         return;
       }
 
-      const lasted = socketOpenedAt ? Date.now() - socketOpenedAt : 0;
-      socketOpenedAt = null;
-      if (lasted >= RECONNECT_STABLE_MS) reconnectAttempts = 0;
-      else reconnectAttempts += 1;
-
       if (useAuthStore.getState().user) {
-        const delay = nextReconnectDelay();
-        reconnectTimer = setTimeout(() => {
-          reconnectTimer = null;
-          connectSocket();
-        }, delay);
+        scheduleReconnect(loss);
       }
     },
     { signal: ac.signal },
@@ -1339,6 +1542,8 @@ export function resetSocket(): void {
     clearTimeout(livenessProbeTimer);
     livenessProbeTimer = null;
   }
+  pendingProbe = null;
+  clearConnectTimer();
   socketListeners?.abort();
   socketListeners = null;
   previewToggleUnsub?.();
@@ -1351,9 +1556,17 @@ export function resetSocket(): void {
     }
     socket = null;
   }
-  setConnected(false);
+  isConnected = false;
+  hasEverConnected = false;
+  consecutiveOpenFailures = 0;
+  notifyConnectionListeners();
   reconnectAttempts = 0;
   socketOpenedAt = null;
+  hiddenSince = null;
+  socketStartedHidden = false;
+  socketOpenedVisible = false;
+  socketReturnedAt = null;
+  lastLossInBackground = false;
   failAllPendingAcks('socket reset');
 }
 
@@ -1361,6 +1574,3 @@ export function reconnectSocket(): void {
   resetSocket();
   connectSocket();
 }
-
-// Keep unused import check happy for newestHeldId
-void newestHeldId;

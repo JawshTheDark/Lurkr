@@ -3,14 +3,21 @@
 
 import React, { useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
   Bell,
   Bookmark,
   ChevronDown,
   ChevronRight,
+  Folder,
+  FolderPlus,
   FolderUp,
+  GripVertical,
   Hash,
   Lock,
   MessageSquare,
+  MoreVertical,
   Pencil,
   Pin,
   Plus,
@@ -28,8 +35,9 @@ import { executeOperRaw, useOperStore } from '../stores/oper';
 import { useBuffersStore, bufferKey, type Buffer } from '../stores/buffers';
 import { useFavoritesStore } from '../stores/favorites';
 import { usePinsStore } from '../stores/pins';
+import { useCategoriesStore, type Category } from '../stores/categories';
 import { useDraftStore } from '../stores/drafts';
-import { useE2eChannelsStore } from '../stores/e2eChannels';
+import { useFishTargetsStore } from '../stores/fishTargets';
 import { useHighlightsStore } from '../stores/highlights';
 import { useDccStore } from '../stores/dcc';
 import { useConfigStore } from '../stores/config';
@@ -39,6 +47,9 @@ import { useSettingsStore } from '../stores/settings';
 import { useDesktopUiStore } from '../stores/desktopUi';
 import { ownMetadataRefusal } from '../lib/commands/metadata';
 import { SYSTEM_KEY } from '../lib/virtualBuffers';
+import { closedNetworkRows } from '../utils/networkFold';
+import { hidesMutedRow } from '../utils/mutedRows';
+import { sameName } from '../utils/foldName';
 import { socketSend } from '../services/socketBus';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
 
@@ -52,6 +63,23 @@ interface BufferListProps {
   onOpenHighlights: () => void;
   onOpenBookmarks: () => void;
   onSelectBuffer?: () => void;
+}
+
+type DragPayload =
+  | { kind: 'network'; id: number }
+  | { kind: 'category'; id: number }
+  | { kind: 'cat-buf'; categoryId: number; bufferId: number }
+  | { kind: 'favorite'; section: 'friends' | 'channels'; bufferId: number }
+  | { kind: 'pin'; networkId: number; target: string };
+
+function reorderArray<T>(list: readonly T[], fromIdx: number, toIdx: number): T[] {
+  if (fromIdx < 0 || toIdx < 0 || fromIdx >= list.length || toIdx >= list.length || fromIdx === toIdx) {
+    return [...list];
+  }
+  const next = [...list];
+  const [moved] = next.splice(fromIdx, 1);
+  next.splice(toIdx, 0, moved);
+  return next;
 }
 
 export const BufferList: React.FC<BufferListProps> = ({
@@ -68,15 +96,20 @@ export const BufferList: React.FC<BufferListProps> = ({
   const navigate = useNavigate();
   const networks = useNetworksStore((s) => s.networks);
   const states = useNetworksStore((s) => s.states);
+  const heldCollapsed = useNetworksStore((s) => s.heldCollapsed);
+  void heldCollapsed;
   const activeKey = useNetworksStore((s) => s.activeKey);
   const buffers = useBuffersStore((s) => s.buffers);
   const favorites = useFavoritesStore((s) => s.entries);
   const pinsByNet = usePinsStore((s) => s.byNetwork);
-  const e2eByNet = useE2eChannelsStore((s) => s.byNetwork);
-  void e2eByNet;
+  const categories = useCategoriesStore((s) => s.categories);
+  const sectionCollapsed = useCategoriesStore((s) => s.sectionCollapsed);
+  const fishByNet = useFishTargetsStore((s) => s.byNetwork);
+  void fishByNet;
   const drafts = useDraftStore((s) => s.drafts);
   const replies = useDraftStore((s) => s.replies);
   const highlightUnread = useHighlightsStore((s) => s.unread);
+  const channelHighlights = useBuffersStore((s) => s.channelHighlights());
   const dccEnabled = useConfigStore((s) => s.features.dcc);
   const dccActiveCount = useDccStore((s) => s.activeCount());
   const isAdmin = useAuthStore((s) => s.isAdmin());
@@ -98,7 +131,8 @@ export const BufferList: React.FC<BufferListProps> = ({
     return () => clearInterval(timer);
   }, [hasAnyTyping, showTyping]);
 
-  const [collapsedNets, setCollapsedNets] = useState<Record<number, boolean>>({});
+  const [editMode, setEditMode] = useState(false);
+  const [dragState, setDragState] = useState<DragPayload | null>(null);
   const [ctx, setCtx] = useState<{
     open: boolean;
     x: number;
@@ -106,21 +140,73 @@ export const BufferList: React.FC<BufferListProps> = ({
     items: ContextMenuItem[];
   }>({ open: false, x: 0, y: 0, items: [] });
 
-  const { friends, favChannels, favKeys } = useMemo(() => {
+  const { friends, favChannels, favKeys, categorySections, excludeKeys } = useMemo(() => {
     const fKeys = new Set(favorites.map((e) => `${e.networkId}::${e.target.toLowerCase()}`));
     const secs = useFavoritesStore.getState().sections();
-    return { friends: secs.friends, favChannels: secs.channels, favKeys: fKeys };
-  }, [favorites, buffers]);
+    const catSecs = useCategoriesStore.getState().sections();
+    const catKeys = new Set(
+      catSecs.flatMap((c) => c.buffers.map((b) => `${b.networkId}::${b.target.toLowerCase()}`)),
+    );
+    return {
+      friends: secs.friends,
+      favChannels: secs.channels,
+      favKeys: fKeys,
+      categorySections: catSecs,
+      excludeKeys: new Set([...fKeys, ...catKeys]),
+    };
+  }, [favorites, categories, buffers]);
+  void favKeys;
 
   const selectBuf = (networkId: number | null, target: string) => {
     useBuffersStore.getState().activate(networkId, target);
     onSelectBuffer?.();
   };
 
+  const isRowMuted = (buf: Buffer) =>
+    buf.networkId != null &&
+    buf.kind === 'channel' &&
+    useIgnoresStore.getState().isChannelUnreadMuted(buf.networkId, buf.target);
+
+  const openCategoryMenuAt = (x: number, y: number, cat: Category) => {
+    const catIdx = categories.findIndex((c) => c.id === cat.id);
+    const moveCatBy = (delta: number) => {
+      const nextIdx = catIdx + delta;
+      if (catIdx < 0 || nextIdx < 0 || nextIdx >= categories.length) return;
+      const reordered = reorderArray(
+        categories.map((c) => c.id),
+        catIdx,
+        nextIdx,
+      );
+      useCategoriesStore.getState().reorder(reordered);
+    };
+    const items: ContextMenuItem[] = [
+      {
+        label: 'Rename Category…',
+        onClick: () => useCategoriesStore.getState().openRename(cat.id),
+      },
+      ...(categories.length > 1
+        ? [
+            ...(catIdx > 0 ? [{ label: 'Move Category Up', onClick: () => moveCatBy(-1) }] : []),
+            ...(catIdx >= 0 && catIdx < categories.length - 1
+              ? [{ label: 'Move Category Down', onClick: () => moveCatBy(1) }]
+              : []),
+          ]
+        : []),
+      { divider: true },
+      {
+        label: 'Delete Category',
+        danger: true,
+        onClick: () => useCategoriesStore.getState().remove(cat.id),
+      },
+    ];
+    setCtx({ open: true, x, y, items });
+  };
+
   const openNetMenu = (e: React.MouseEvent, net: Network) => {
     e.preventDefault();
     const st = states[net.id]?.state;
     const connected = canDisconnect(st);
+    const hideMuted = !!net.hide_muted;
     const items: ContextMenuItem[] = [
       {
         label: 'Join Channel…',
@@ -145,6 +231,12 @@ export const BufferList: React.FC<BufferListProps> = ({
       {
         label: 'Reconnect',
         onClick: () => void useNetworksStore.getState().reconnect(net.id),
+      },
+      { divider: true },
+      {
+        label: 'Hide Muted Channels',
+        checked: hideMuted,
+        onClick: () => useNetworksStore.getState().setHideMuted(net.id, !hideMuted),
       },
       ...(st === 'connected'
         ? isNetworkOper(states[net.id])
@@ -274,6 +366,40 @@ export const BufferList: React.FC<BufferListProps> = ({
               onClick: () => usePinsStore.getState().pin(nid, buf.target),
             },
       );
+
+      const inCategory = useCategoriesStore.getState().categoryOf(nid, buf.target);
+      const categoryChildren: ContextMenuItem[] = categories.map((cat) => {
+        const here = inCategory?.id === cat.id;
+        return {
+          label: cat.name,
+          checked: here,
+          disabled: here,
+          onClick: () => useCategoriesStore.getState().place(nid, buf.target, cat.id),
+        };
+      });
+      if (categoryChildren.length > 0) categoryChildren.push({ divider: true });
+      categoryChildren.push({
+        label: 'New Category…',
+        onClick: () => useCategoriesStore.getState().openCreate({ networkId: nid, target: buf.target }),
+      });
+      if (inCategory) {
+        categoryChildren.push({
+          label: `Remove from ${inCategory.name}`,
+          onClick: () => useCategoriesStore.getState().place(nid, buf.target, null),
+        });
+      }
+      items.push({ divider: true }, { label: 'Category', children: categoryChildren });
+    }
+
+    if (buf.kind === 'server') {
+      const net = networks.find((n) => n.id === nid);
+      if (net) {
+        items.push({
+          label: 'Hide Muted Channels',
+          checked: !!net.hide_muted,
+          onClick: () => useNetworksStore.getState().setHideMuted(nid, !net.hide_muted),
+        });
+      }
     }
 
     if (buf.kind === 'channel' && isNetworkOper(states[nid])) {
@@ -338,25 +464,67 @@ export const BufferList: React.FC<BufferListProps> = ({
     setCtx({ open: true, x: e.clientX, y: e.clientY, items });
   };
 
-  const renderBufferRow = (buf: Buffer, labelOverride?: string, showNetTag?: string) => {
+  const renderBufferRow = (
+    buf: Buffer,
+    options?: {
+      labelOverride?: string;
+      showNetTag?: string;
+      drag?: DragPayload;
+      onDropOn?: (source: DragPayload) => void;
+      onMoveUp?: () => void;
+      onMoveDown?: () => void;
+    },
+  ) => {
+    const labelOverride = options?.labelOverride;
+    const showNetTag = options?.showNetTag;
     const k = bufferKey(buf.networkId, buf.target);
     const isActive = activeKey === k;
     const hasDraft = !!(drafts[k] || replies[k]);
     const isPinned =
       buf.networkId != null &&
-      (pinsByNet[buf.networkId] || []).some((p) => p.toLowerCase() === buf.target.toLowerCase());
-    const isE2e =
+      (pinsByNet[buf.networkId] || []).some((p) => sameName(buf.networkId, p, buf.target));
+    const hasFish =
+      buf.networkId != null && useFishTargetsStore.getState().hasKey(buf.networkId, buf.target);
+    const muted = isRowMuted(buf);
+    const netOffline =
       buf.networkId != null &&
-      buf.kind === 'channel' &&
-      useE2eChannelsStore.getState().isEnabled(buf.networkId, buf.target);
-    const muted =
-      buf.networkId != null &&
-      buf.kind === 'channel' &&
-      useIgnoresStore.getState().isChannelUnreadMuted(buf.networkId, buf.target);
+      states[buf.networkId]?.state !== undefined &&
+      states[buf.networkId]?.state !== 'connected';
+    const inactiveChannel = buf.kind === 'channel' && !buf.joined;
+    const rowColor = isActive
+      ? 'var(--buffer-accent, var(--fg))'
+      : buf.highlighted > 0
+        ? 'var(--buffer-highlight)'
+        : buf.unread > 0 && !muted
+          ? 'var(--buffer-unread)'
+          : muted
+            ? 'var(--buffer-muted, var(--fg-muted))'
+            : inactiveChannel || netOffline
+              ? 'var(--buffer-offline, var(--fg-muted))'
+              : 'var(--buffer-name, var(--fg))';
 
     return (
       <div
-        key={k}
+        key={`${showNetTag || 'net'}:${k}`}
+        draggable={editMode && !!options?.drag}
+        onDragStart={(e) => {
+          if (!editMode || !options?.drag) return;
+          e.stopPropagation();
+          setDragState(options.drag);
+        }}
+        onDragOver={(e) => {
+          if (!editMode || !dragState || !options?.onDropOn) return;
+          e.preventDefault();
+          e.stopPropagation();
+        }}
+        onDrop={(e) => {
+          if (!editMode || !dragState || !options?.onDropOn) return;
+          e.preventDefault();
+          e.stopPropagation();
+          options.onDropOn(dragState);
+          setDragState(null);
+        }}
+        onDragEnd={() => setDragState(null)}
         onClick={() => selectBuf(buf.networkId, buf.target)}
         onContextMenu={(e) => openBufMenu(e, buf)}
         style={{
@@ -366,20 +534,19 @@ export const BufferList: React.FC<BufferListProps> = ({
           padding: '5px 8px',
           borderRadius: '5px',
           cursor: 'pointer',
-          background: isActive ? 'var(--alt-bg)' : 'transparent',
-          color: isActive
-            ? 'var(--fg)'
-            : buf.highlighted > 0
-              ? 'var(--buffer-highlight)'
-              : buf.unread > 0 && !muted
-                ? 'var(--buffer-unread)'
-                : buf.kind === 'channel' && !buf.joined
-                  ? 'var(--fg-muted)'
-                  : 'var(--fg)',
+          background: isActive ? 'var(--buffer-selected-bg, var(--alt-bg))' : 'transparent',
+          color: rowColor,
           fontWeight: buf.unread > 0 && !muted ? 600 : 400,
           fontSize: '0.9em',
         }}
       >
+        {editMode && options?.drag && (
+          <GripVertical
+            size={12}
+            aria-hidden="true"
+            style={{ color: 'var(--fg-muted)', flexShrink: 0, cursor: 'grab' }}
+          />
+        )}
         <span style={{ color: 'var(--fg-muted)', display: 'flex', flexShrink: 0 }}>
           {buf.kind === 'channel' ? (
             <Hash size={14} />
@@ -398,7 +565,7 @@ export const BufferList: React.FC<BufferListProps> = ({
             overflow: 'hidden',
             textOverflow: 'ellipsis',
             whiteSpace: 'nowrap',
-            opacity: buf.kind === 'channel' && !buf.joined ? 0.6 : 1,
+            opacity: inactiveChannel ? 0.6 : 1,
           }}
         >
           {labelOverride || buf.target}
@@ -409,9 +576,9 @@ export const BufferList: React.FC<BufferListProps> = ({
           )}
         </span>
         {isPinned && <Pin size={11} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} />}
-        {isE2e && (
-          <span title="End-to-end encrypted (RPE2E)" style={{ display: 'flex', flexShrink: 0 }}>
-            <Lock size={11} style={{ color: 'var(--good)' }} />
+        {hasFish && (
+          <span title="Encrypted with a FiSH key" style={{ display: 'flex', flexShrink: 0 }}>
+            <Lock size={11} style={{ color: 'var(--good)' }} aria-label="Encrypted with FiSH" />
           </span>
         )}
         {hasDraft && <Pencil size={11} style={{ color: 'var(--accent)', flexShrink: 0 }} />}
@@ -449,6 +616,35 @@ export const BufferList: React.FC<BufferListProps> = ({
             </span>
           );
         })()}
+        {editMode && (options?.onMoveUp || options?.onMoveDown) && (
+          <span
+            style={{ display: 'inline-flex', gap: '2px', flexShrink: 0 }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            {options.onMoveUp && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Move up"
+                onClick={options.onMoveUp}
+                style={{ padding: '1px' }}
+              >
+                <ArrowUp size={11} />
+              </button>
+            )}
+            {options.onMoveDown && (
+              <button
+                type="button"
+                className="icon-btn"
+                title="Move down"
+                onClick={options.onMoveDown}
+                style={{ padding: '1px' }}
+              >
+                <ArrowDown size={11} />
+              </button>
+            )}
+          </span>
+        )}
         {buf.highlighted > 0 ? (
           <span
             style={{
@@ -467,7 +663,7 @@ export const BufferList: React.FC<BufferListProps> = ({
             style={{
               background: 'var(--alt-bg)',
               color: 'var(--buffer-unread)',
-              border: '1px solid var(--border)',
+              border: '1px solid var(--buffer-border, var(--border))',
               borderRadius: '10px',
               padding: '0 6px',
               fontSize: '0.75em',
@@ -481,16 +677,18 @@ export const BufferList: React.FC<BufferListProps> = ({
   };
 
   const sysBuf = buffers[SYSTEM_KEY];
+  const hasChannelHighlights = channelHighlights > 0;
+  const bellAlert = hasChannelHighlights || highlightUnread > 0;
 
   return (
     <div
-      className="buffer-list"
+      className={`buffer-list ${editMode ? 'editing' : ''}`}
       style={{
         width: '100%',
         flex: 1,
         minHeight: 0,
         height: '100%',
-        background: 'var(--bg-soft)',
+        background: 'var(--buffer-bg, var(--bg-soft))',
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
@@ -500,7 +698,7 @@ export const BufferList: React.FC<BufferListProps> = ({
       <div
         style={{
           padding: '8px',
-          borderBottom: '1px solid var(--border)',
+          borderBottom: '1px solid var(--buffer-border, var(--border))',
           display: 'flex',
           alignItems: 'center',
           justifyContent: 'space-between',
@@ -509,7 +707,9 @@ export const BufferList: React.FC<BufferListProps> = ({
           columnGap: '4px',
         }}
       >
-        <strong style={{ fontSize: '1em', letterSpacing: '0.02em', flexShrink: 0 }}>Lurker</strong>
+        <strong style={{ fontSize: '1em', letterSpacing: '0.02em', flexShrink: 0, color: 'var(--buffer-header, var(--fg))' }}>
+          Lurker
+        </strong>
         <div
           style={{
             display: 'flex',
@@ -528,13 +728,21 @@ export const BufferList: React.FC<BufferListProps> = ({
           </button>
           <button
             type="button"
-            title="Highlights & Activity"
+            data-testid="activity-bell-btn"
+            title={
+              hasChannelHighlights
+                ? `Activity — ${channelHighlights} highlight${channelHighlights === 1 ? '' : 's'}`
+                : 'Highlights & Activity'
+            }
             onClick={onOpenHighlights}
             className="icon-btn"
-            style={{ position: 'relative' }}
+            style={{
+              position: 'relative',
+              color: hasChannelHighlights ? 'var(--buffer-highlight)' : undefined,
+            }}
           >
             <Bell size={15} />
-            {highlightUnread > 0 && (
+            {bellAlert && (
               <span
                 style={{
                   position: 'absolute',
@@ -543,13 +751,32 @@ export const BufferList: React.FC<BufferListProps> = ({
                   width: '7px',
                   height: '7px',
                   borderRadius: '50%',
-                  background: 'var(--accent)',
+                  background: hasChannelHighlights ? 'var(--buffer-highlight)' : 'var(--accent)',
                 }}
               />
             )}
           </button>
           <button type="button" title="Bookmarks" onClick={onOpenBookmarks} className="icon-btn">
             <Bookmark size={15} />
+          </button>
+          <button
+            type="button"
+            title={editMode ? 'Done reordering' : 'Edit sidebar layout'}
+            aria-label={editMode ? 'Done reordering' : 'Edit sidebar layout'}
+            onClick={() => setEditMode((v) => !v)}
+            className="icon-btn"
+            style={{ color: editMode ? 'var(--accent)' : undefined }}
+          >
+            <ArrowUpDown size={15} />
+          </button>
+          <button
+            type="button"
+            title="New Category"
+            aria-label="New Category"
+            onClick={() => useCategoriesStore.getState().openCreate(null)}
+            className="icon-btn"
+          >
+            <FolderPlus size={15} />
           </button>
           {dccEnabled && (
             <button
@@ -586,67 +813,360 @@ export const BufferList: React.FC<BufferListProps> = ({
         </div>
       </div>
 
+      {editMode && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            padding: '5px 8px',
+            borderBottom: '1px solid var(--buffer-border, var(--border))',
+            fontSize: '0.75em',
+            color: 'var(--fg-muted)',
+          }}
+        >
+          <span>Drag or use arrows to reorder</span>
+          <button
+            type="button"
+            onClick={() => setEditMode(false)}
+            style={{
+              background: 'var(--accent)',
+              color: '#fff',
+              border: 'none',
+              borderRadius: '4px',
+              padding: '2px 8px',
+              fontSize: '0.95em',
+              cursor: 'pointer',
+            }}
+          >
+            Done
+          </button>
+        </div>
+      )}
+
       {/* Scrollable buffer tree */}
       <div style={{ flex: 1, overflowY: 'auto', padding: '8px 6px', display: 'flex', flexDirection: 'column', gap: '10px' }}>
-        {sysBuf && renderBufferRow(sysBuf, 'System Console')}
+        {sysBuf && renderBufferRow(sysBuf, { labelOverride: 'System Console' })}
 
-        {friends.length > 0 && (
-          <div>
-            <div style={{ fontSize: '0.72em', fontWeight: 700, color: 'var(--fg-muted)', padding: '2px 8px', textTransform: 'uppercase' }}>
-              Friends
+        {friends.length > 0 && (() => {
+          const folded = sectionCollapsed.friends;
+          const allFriends = friends
+            .map((f) => ({
+              entry: f,
+              buf: buffers[bufferKey(f.networkId, f.target)],
+            }))
+            .filter((x): x is { entry: (typeof friends)[number]; buf: Buffer } => !!x.buf);
+          const visibleFriends = folded
+            ? closedNetworkRows(
+                allFriends.map((x) => x.buf),
+                {
+                  isUnread: (b) => b.unread > 0 && !isRowMuted(b),
+                  isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
+                },
+              )
+            : allFriends.map((x) => x.buf);
+          const reorderFavs = (fromId: number, toId: number) => {
+            const fullIds = favorites.map((e) => e.bufferId);
+            const fromIdx = fullIds.indexOf(fromId);
+            const toIdx = fullIds.indexOf(toId);
+            if (fromIdx === -1 || toIdx === -1) return;
+            useFavoritesStore.getState().reorder(reorderArray(fullIds, fromIdx, toIdx));
+          };
+          return (
+            <div>
+              <div
+                onClick={() => useCategoriesStore.getState().setSectionCollapsed('friends', !folded)}
+                style={{
+                  fontSize: '0.72em',
+                  fontWeight: 700,
+                  color: 'var(--buffer-header, var(--fg-muted))',
+                  padding: '2px 8px',
+                  textTransform: 'uppercase',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  cursor: 'pointer',
+                }}
+              >
+                {folded ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                <span>Friends</span>
+              </div>
+              {visibleFriends.map((b, i) => {
+                const netName = networks.find((n) => n.id === b.networkId)?.name;
+                return renderBufferRow(b, {
+                  showNetTag: netName,
+                  drag: b.id != null ? { kind: 'favorite', section: 'friends', bufferId: b.id } : undefined,
+                  onDropOn: (src) => {
+                    if (src.kind === 'favorite' && b.id != null) reorderFavs(src.bufferId, b.id);
+                  },
+                  onMoveUp:
+                    i > 0 && b.id != null && visibleFriends[i - 1].id != null
+                      ? () => reorderFavs(b.id!, visibleFriends[i - 1].id!)
+                      : undefined,
+                  onMoveDown:
+                    i < visibleFriends.length - 1 && b.id != null && visibleFriends[i + 1].id != null
+                      ? () => reorderFavs(b.id!, visibleFriends[i + 1].id!)
+                      : undefined,
+                });
+              })}
             </div>
-            {friends.map((f) => {
-              const b = buffers[bufferKey(f.networkId, f.target)];
-              const netName = networks.find((n) => n.id === f.networkId)?.name;
-              return b ? renderBufferRow(b, undefined, netName) : null;
-            })}
-          </div>
-        )}
+          );
+        })()}
 
-        {favChannels.length > 0 && (
-          <div>
-            <div style={{ fontSize: '0.72em', fontWeight: 700, color: 'var(--fg-muted)', padding: '2px 8px', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '4px' }}>
-              <Star size={10} /> Favorites
+        {favChannels.length > 0 && (() => {
+          const folded = sectionCollapsed.favorites;
+          const allFavs = favChannels
+            .map((c) => buffers[bufferKey(c.networkId, c.target)])
+            .filter((b): b is Buffer => !!b);
+          const visibleFavs = folded
+            ? closedNetworkRows(allFavs, {
+                isUnread: (b) => b.unread > 0 && !isRowMuted(b),
+                isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
+              })
+            : allFavs;
+          const reorderFavs = (fromId: number, toId: number) => {
+            const fullIds = favorites.map((e) => e.bufferId);
+            const fromIdx = fullIds.indexOf(fromId);
+            const toIdx = fullIds.indexOf(toId);
+            if (fromIdx === -1 || toIdx === -1) return;
+            useFavoritesStore.getState().reorder(reorderArray(fullIds, fromIdx, toIdx));
+          };
+          return (
+            <div>
+              <div
+                onClick={() => useCategoriesStore.getState().setSectionCollapsed('favorites', !folded)}
+                style={{
+                  fontSize: '0.72em',
+                  fontWeight: 700,
+                  color: 'var(--buffer-header, var(--fg-muted))',
+                  padding: '2px 8px',
+                  textTransform: 'uppercase',
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '4px',
+                  cursor: 'pointer',
+                }}
+              >
+                {folded ? <ChevronRight size={12} /> : <ChevronDown size={12} />}
+                <Star size={10} /> Favorites
+              </div>
+              {visibleFavs.map((b, i) => {
+                const netName = networks.find((n) => n.id === b.networkId)?.name;
+                return renderBufferRow(b, {
+                  showNetTag: netName,
+                  drag: b.id != null ? { kind: 'favorite', section: 'channels', bufferId: b.id } : undefined,
+                  onDropOn: (src) => {
+                    if (src.kind === 'favorite' && b.id != null) reorderFavs(src.bufferId, b.id);
+                  },
+                  onMoveUp:
+                    i > 0 && b.id != null && visibleFavs[i - 1].id != null
+                      ? () => reorderFavs(b.id!, visibleFavs[i - 1].id!)
+                      : undefined,
+                  onMoveDown:
+                    i < visibleFavs.length - 1 && b.id != null && visibleFavs[i + 1].id != null
+                      ? () => reorderFavs(b.id!, visibleFavs[i + 1].id!)
+                      : undefined,
+                });
+              })}
             </div>
-            {favChannels.map((c) => {
-              const b = buffers[bufferKey(c.networkId, c.target)];
-              const netName = networks.find((n) => n.id === c.networkId)?.name;
-              return b ? renderBufferRow(b, undefined, netName) : null;
-            })}
-          </div>
-        )}
+          );
+        })()}
 
-        {networks.map((net) => {
+        {categorySections.map((cat, catIdx) => {
+          const resolvedBufs = cat.buffers
+            .map((e) => buffers[bufferKey(e.networkId, e.target)])
+            .filter((b): b is Buffer => !!b);
+          const visibleCatBufs = cat.collapsed
+            ? closedNetworkRows(resolvedBufs, {
+                isUnread: (b) => b.unread > 0 && !isRowMuted(b),
+                isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
+              })
+            : resolvedBufs;
+          const reorderCatBufs = (fromId: number, toId: number) => {
+            const fullIds = cat.buffers.map((b) => b.bufferId);
+            const fromIdx = fullIds.indexOf(fromId);
+            const toIdx = fullIds.indexOf(toId);
+            if (fromIdx === -1 || toIdx === -1) return;
+            useCategoriesStore.getState().reorderBuffers(cat.id, reorderArray(fullIds, fromIdx, toIdx));
+          };
+
+          return (
+            <div
+              key={`cat:${cat.id}`}
+              className="net category"
+              draggable={editMode}
+              onDragStart={(e) => {
+                if (!editMode) return;
+                e.stopPropagation();
+                setDragState({ kind: 'category', id: cat.id });
+              }}
+              onDragOver={(e) => {
+                if (editMode && dragState?.kind === 'category') e.preventDefault();
+              }}
+              onDrop={(e) => {
+                if (!editMode || dragState?.kind !== 'category') return;
+                e.preventDefault();
+                const ids = categories.map((c) => c.id);
+                const fromIdx = ids.indexOf(dragState.id);
+                if (fromIdx !== -1 && fromIdx !== catIdx) {
+                  useCategoriesStore.getState().reorder(reorderArray(ids, fromIdx, catIdx));
+                }
+                setDragState(null);
+              }}
+              onDragEnd={() => setDragState(null)}
+            >
+              <div
+                className="net-head category-head"
+                onClick={() => useCategoriesStore.getState().setCollapsed(cat.id, !cat.collapsed)}
+                onContextMenu={(e) => {
+                  e.preventDefault();
+                  openCategoryMenuAt(e.clientX, e.clientY, cat);
+                }}
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '5px',
+                  padding: '4px 6px',
+                  cursor: 'pointer',
+                  fontSize: '0.82em',
+                  fontWeight: 700,
+                  color: 'var(--buffer-header, var(--fg-muted))',
+                }}
+              >
+                {editMode && <GripVertical size={12} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} />}
+                {cat.collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                <Folder size={13} style={{ flexShrink: 0 }} />
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--buffer-header, var(--fg))' }}>
+                  {cat.name}
+                </span>
+                <button
+                  type="button"
+                  title="Category menu"
+                  aria-label={`Category options for ${cat.name}`}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    openCategoryMenuAt(rect.left, rect.bottom + 2, cat);
+                  }}
+                  style={{
+                    background: 'transparent',
+                    border: 'none',
+                    color: 'var(--fg-muted)',
+                    cursor: 'pointer',
+                    padding: '2px',
+                    display: 'flex',
+                  }}
+                >
+                  <MoreVertical size={13} />
+                </button>
+              </div>
+              <div style={{ paddingLeft: '8px', display: 'flex', flexDirection: 'column', gap: '1px' }}>
+                {visibleCatBufs.map((b, i) => {
+                  const netName = networks.find((n) => n.id === b.networkId)?.name;
+                  return renderBufferRow(b, {
+                    showNetTag: netName,
+                    drag: b.id != null ? { kind: 'cat-buf', categoryId: cat.id, bufferId: b.id } : undefined,
+                    onDropOn: (src) => {
+                      if (src.kind === 'cat-buf' && src.categoryId === cat.id && b.id != null) {
+                        reorderCatBufs(src.bufferId, b.id);
+                      }
+                    },
+                    onMoveUp:
+                      i > 0 && b.id != null && visibleCatBufs[i - 1].id != null
+                        ? () => reorderCatBufs(b.id!, visibleCatBufs[i - 1].id!)
+                        : undefined,
+                    onMoveDown:
+                      i < visibleCatBufs.length - 1 && b.id != null && visibleCatBufs[i + 1].id != null
+                        ? () => reorderCatBufs(b.id!, visibleCatBufs[i + 1].id!)
+                        : undefined,
+                  });
+                })}
+              </div>
+            </div>
+          );
+        })}
+
+        {networks.map((net, netIdx) => {
           const st = states[net.id]?.state;
-          const collapsed = !!collapsedNets[net.id];
+          const folded = useNetworksStore.getState().isFolded(net.id);
+          const hideMuted = !!net.hide_muted;
           const netBufs = Object.values(buffers).filter((b) => b.networkId === net.id);
           const pinned = pinsByNet[net.id] || [];
 
           const serverBuf = netBufs.find((b) => b.kind === 'server');
-          const restBufs = netBufs
-            .filter(
-              (b) =>
-                b.kind !== 'server' &&
-                !favKeys.has(`${net.id}::${b.target.toLowerCase()}`),
-            )
+          const unExcludedBufs = netBufs.filter(
+            (b) => b.kind !== 'server' && !excludeKeys.has(`${net.id}::${b.target.toLowerCase()}`),
+          );
+          const pinnedBufs: Buffer[] = [];
+          const pinnedTargetsLower = new Set<string>();
+          for (const pinTarget of pinned) {
+            const match = unExcludedBufs.find((b) => sameName(net.id, b.target, pinTarget));
+            if (match) {
+              pinnedBufs.push(match);
+              pinnedTargetsLower.add(match.target.toLowerCase());
+            }
+          }
+          const unpinnedBufs = unExcludedBufs
+            .filter((b) => !pinnedTargetsLower.has(b.target.toLowerCase()))
+            .filter((b) => {
+              const active = activeKey === bufferKey(b.networkId, b.target);
+              return !hidesMutedRow({
+                hideMuted,
+                muted: isRowMuted(b),
+                highlighted: b.highlighted,
+                active,
+                kept: false,
+              });
+            })
             .sort((a, b) => {
-              const aLower = a.target.toLowerCase();
-              const bLower = b.target.toLowerCase();
-              const pa = pinned.findIndex((p) => p.toLowerCase() === aLower);
-              const pb = pinned.findIndex((p) => p.toLowerCase() === bLower);
-              if (pa !== -1 || pb !== -1) {
-                if (pa === -1) return 1;
-                if (pb === -1) return -1;
-                return pa - pb;
-              }
               if (a.kind !== b.kind) return a.kind === 'channel' ? -1 : 1;
-              return aLower.localeCompare(bLower);
+              return a.target.toLowerCase().localeCompare(b.target.toLowerCase());
             });
 
+          const openRows = [...pinnedBufs, ...unpinnedBufs];
+          const shownNetBufs = folded
+            ? closedNetworkRows(
+                serverBuf ? [serverBuf, ...openRows] : openRows,
+                {
+                  isUnread: (b) => b.unread > 0 && !isRowMuted(b),
+                  isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
+                },
+              )
+            : openRows;
+
+          const reorderPin = (fromTarget: string, toTarget: string) => {
+            const fromIdx = pinned.findIndex((p) => sameName(net.id, p, fromTarget));
+            const toIdx = pinned.findIndex((p) => sameName(net.id, p, toTarget));
+            if (fromIdx === -1 || toIdx === -1) return;
+            usePinsStore.getState().reorder(net.id, reorderArray(pinned, fromIdx, toIdx));
+          };
+
           return (
-            <div key={net.id}>
+            <div
+              key={net.id}
+              draggable={editMode}
+              onDragStart={(e) => {
+                if (!editMode) return;
+                e.stopPropagation();
+                setDragState({ kind: 'network', id: net.id });
+              }}
+              onDragOver={(e) => {
+                if (editMode && dragState?.kind === 'network') e.preventDefault();
+              }}
+              onDrop={(e) => {
+                if (!editMode || dragState?.kind !== 'network') return;
+                e.preventDefault();
+                const ids = networks.map((n) => n.id);
+                const fromIdx = ids.indexOf(dragState.id);
+                if (fromIdx !== -1 && fromIdx !== netIdx) {
+                  void useNetworksStore.getState().reorder(reorderArray(ids, fromIdx, netIdx));
+                }
+                setDragState(null);
+              }}
+              onDragEnd={() => setDragState(null)}
+            >
               <div
-                onClick={() => setCollapsedNets((m) => ({ ...m, [net.id]: !m[net.id] }))}
+                onClick={() => useNetworksStore.getState().setCollapsed(net.id, !folded)}
                 onContextMenu={(e) => openNetMenu(e, net)}
                 style={{
                   display: 'flex',
@@ -656,10 +1176,11 @@ export const BufferList: React.FC<BufferListProps> = ({
                   cursor: 'pointer',
                   fontSize: '0.82em',
                   fontWeight: 700,
-                  color: 'var(--fg-muted)',
+                  color: 'var(--buffer-header, var(--fg-muted))',
                 }}
               >
-                {collapsed ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
+                {editMode && <GripVertical size={12} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} />}
+                {folded ? <ChevronRight size={13} /> : <ChevronDown size={13} />}
                 <span
                   style={{
                     width: '7px',
@@ -667,14 +1188,14 @@ export const BufferList: React.FC<BufferListProps> = ({
                     borderRadius: '50%',
                     background:
                       st === 'connected'
-                        ? 'var(--good)'
+                        ? 'var(--buffer-connected, var(--good))'
                         : st === 'connecting' || st === 'reconnecting'
-                          ? 'var(--warn)'
-                          : 'var(--bad)',
+                          ? 'var(--buffer-connecting, var(--warn))'
+                          : 'var(--buffer-disconnected, var(--bad))',
                     flexShrink: 0,
                   }}
                 />
-                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--fg)' }}>
+                <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--buffer-header, var(--fg))' }}>
                   {net.name}
                 </span>
                 <button
@@ -696,12 +1217,30 @@ export const BufferList: React.FC<BufferListProps> = ({
                   <Plus size={13} />
                 </button>
               </div>
-              {!collapsed && (
-                <div style={{ paddingLeft: '8px', display: 'flex', flexDirection: 'column', gap: '1px' }}>
-                  {serverBuf && renderBufferRow(serverBuf, net.name)}
-                  {restBufs.map((b) => renderBufferRow(b))}
-                </div>
-              )}
+              <div style={{ paddingLeft: '8px', display: 'flex', flexDirection: 'column', gap: '1px' }}>
+                {!folded && serverBuf && renderBufferRow(serverBuf, { labelOverride: net.name })}
+                {shownNetBufs.map((b, i) => {
+                  const isPinRow = !folded && i < pinnedBufs.length;
+                  return renderBufferRow(b, {
+                    drag: isPinRow ? { kind: 'pin', networkId: net.id, target: b.target } : undefined,
+                    onDropOn: isPinRow
+                      ? (src) => {
+                          if (src.kind === 'pin' && src.networkId === net.id) {
+                            reorderPin(src.target, b.target);
+                          }
+                        }
+                      : undefined,
+                    onMoveUp:
+                      isPinRow && i > 0
+                        ? () => reorderPin(b.target, pinnedBufs[i - 1].target)
+                        : undefined,
+                    onMoveDown:
+                      isPinRow && i < pinnedBufs.length - 1
+                        ? () => reorderPin(b.target, pinnedBufs[i + 1].target)
+                        : undefined,
+                  });
+                })}
+              </div>
             </div>
           );
         })}
@@ -713,7 +1252,7 @@ export const BufferList: React.FC<BufferListProps> = ({
             margin: '6px',
             padding: '7px 10px',
             borderRadius: '5px',
-            border: '1px dashed var(--border)',
+            border: '1px dashed var(--buffer-border, var(--border))',
             background: 'transparent',
             color: 'var(--fg-muted)',
             cursor: 'pointer',

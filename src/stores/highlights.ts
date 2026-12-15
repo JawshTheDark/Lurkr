@@ -9,6 +9,7 @@ export interface HighlightItem {
   kind?: 'highlight' | 'dm' | 'reaction' | 'always_notify';
   networkId: number;
   target: string;
+  bufferId?: number | null;
   nick: string;
   type: string;
   text: string;

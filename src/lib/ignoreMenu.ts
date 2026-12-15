@@ -14,15 +14,14 @@ const LEVEL_LABELS: Record<string, string> = {
   MSGS: 'MSGS — Direct messages',
 };
 
-// Put broad/modifier levels first, then concrete IRC event types in canonical
-// order (omitting documented no-op CTCPS, matching IgnoreRulesPanel).
+// Put broad/modifier levels first, then concrete IRC event types in canonical order.
 const SUBMENU_LEVELS: string[] = [
   'ALL',
   'NOHIGHLIGHT',
   'NOUNREAD',
   'NONOTIFY',
   ...CANONICAL_ORDER.filter(
-    (l) => l !== 'ALL' && l !== 'NOHIGHLIGHT' && l !== 'NOUNREAD' && l !== 'NONOTIFY' && l !== 'CTCPS',
+    (l) => l !== 'ALL' && l !== 'NOHIGHLIGHT' && l !== 'NOUNREAD' && l !== 'NONOTIFY',
   ),
 ];
 

@@ -15,17 +15,21 @@ import {
 
 let audioCtx: AudioContext | null = null;
 
-export function playSound(): void {
+export function playSound(volume?: unknown): void {
   try {
     const Ctx = window.AudioContext || (window as any).webkitAudioContext;
     if (!Ctx) return;
     if (!audioCtx) audioCtx = new Ctx();
     const osc = audioCtx.createOscillator();
     const gain = audioCtx.createGain();
+    const vol =
+      typeof volume === 'number' && Number.isFinite(volume)
+        ? Math.max(0, Math.min(1, volume / 100)) * 0.1
+        : 0.06;
     osc.type = 'sine';
     osc.frequency.setValueAtTime(660, audioCtx.currentTime);
     osc.frequency.exponentialRampToValueAtTime(880, audioCtx.currentTime + 0.08);
-    gain.gain.setValueAtTime(0.06, audioCtx.currentTime);
+    gain.gain.setValueAtTime(Math.max(0.002, vol), audioCtx.currentTime);
     gain.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + 0.16);
     osc.connect(gain);
     gain.connect(audioCtx.destination);
@@ -86,39 +90,65 @@ export function notifyForEvent(event: any): void {
   const notifyLevel = useChannelNotifyStore.getState().levelFor(networkId, target);
   if (notifyLevel === 'mute') return;
 
+  const isKicked = event.type === 'kick' && !!event.notify;
+  const kindKey = isKicked
+    ? 'kicked'
+    : isHighlight
+      ? 'highlight'
+      : isDm
+        ? 'dm'
+        : notifyLevel === 'all'
+          ? 'always_notify'
+          : null;
+  if (!kindKey) return;
+  if (settings.effective(`notifications.${kindKey}.enabled`) === false) return;
+
+  const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
   const activeKey = useNetworksStore.getState().activeKey;
   const isViewingBuffer =
+    !hidden &&
     document.hasFocus() &&
     document.visibilityState === 'visible' &&
     activeKey === `${networkId}::${target}`;
 
-  const shouldAlert = isHighlight || isDm || notifyLevel === 'all';
-  if (!shouldAlert || isViewingBuffer) return;
+  const desktopEnabled = settings.effective('notifications.desktop.enabled') !== false;
+  const viewedSound = settings.effective('notifications.viewed_buffer.sound') === true;
+  const backgroundSound = settings.effective('notifications.background_tab.sound') === true;
+  const legacySoundDisabled = settings.effective('notifications.sound.enabled') === false;
+  const kindSoundEnabled =
+    !legacySoundDisabled &&
+    settings.effective(`notifications.${kindKey}.sound.enabled`) !== false;
+
+  const allowSound =
+    kindSoundEnabled &&
+    (!isViewingBuffer || viewedSound) &&
+    (!hidden || backgroundSound);
+
+  if (allowSound) {
+    playSound(settings.effective(`notifications.${kindKey}.sound.volume`));
+  }
+
+  if (isViewingBuffer) return;
 
   const title = isDm ? event.nick || target : `${event.nick || ''} in ${target}`;
   const body = event.text || '';
+  const messageId =
+    typeof event.id === 'number' && Number.isInteger(event.id) && event.id > 0
+      ? event.id
+      : null;
 
-  if (settings.effective('notifications.sound.enabled') !== false) {
-    playSound();
+  if (!hidden) {
+    useToastsStore.getState().push({
+      title,
+      body,
+      networkId: Number(networkId),
+      target,
+      messageId: messageId ?? undefined,
+      kind: isKicked ? 'always_notify' : isHighlight ? 'highlight' : isDm ? 'dm' : 'always_notify',
+    });
   }
 
-  const messageId = typeof event.id === 'number' && Number.isInteger(event.id) && event.id > 0
-    ? event.id
-    : null;
-
-  useToastsStore.getState().push({
-    title,
-    body,
-    networkId: Number(networkId),
-    target,
-    messageId: messageId ?? undefined,
-    kind: isHighlight ? 'highlight' : isDm ? 'dm' : 'always_notify',
-  });
-
-  if (
-    settings.effective('notifications.desktop.enabled') !== false &&
-    (!document.hasFocus() || document.visibilityState !== 'visible')
-  ) {
+  if (desktopEnabled && (!document.hasFocus() || document.visibilityState !== 'visible')) {
     const bufferPath = buildNotificationPath(Number(networkId), target, messageId);
     sendDesktopNotification(title, body, bufferPath, () => {
       executeNotificationJump({

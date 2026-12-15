@@ -15,13 +15,44 @@ export interface RedactedFrame {
   reason?: string;
   self: boolean;
   time: string;
+  text?: string;
 }
+
+export interface DeletePromptState {
+  open: boolean;
+  messageId: number | null;
+  networkId: number | null;
+  target: string;
+  nick: string;
+  text: string;
+}
+
+const NO_PROMPT: DeletePromptState = {
+  open: false,
+  messageId: null,
+  networkId: null,
+  target: '',
+  nick: '',
+  text: '',
+};
 
 interface RedactionsState {
   byMessage: Record<number, Redaction>;
+  prompt: DeletePromptState;
+  revealed: Record<number, boolean>;
   get: (
     message: { id?: number | string | null; redaction?: Redaction } | null | undefined,
   ) => Redaction | undefined;
+  isRevealed: (id: number | string | null | undefined) => boolean;
+  openPrompt: (message: {
+    id?: number | string | null;
+    networkId?: number | null;
+    target?: string | null;
+    nick?: string | null;
+    text?: string | null;
+  }) => void;
+  closePrompt: () => void;
+  toggleRevealed: (id: number | string) => void;
   noteFromEvents: (
     events: Array<{ id?: number | string | null; redaction?: Redaction }>,
     networkId: number | null | undefined,
@@ -34,11 +65,46 @@ interface RedactionsState {
 
 export const useRedactionsStore = create<RedactionsState>((set, get) => ({
   byMessage: {},
+  prompt: { ...NO_PROMPT },
+  revealed: {},
 
   get: (message) => {
     if (!message || message.id == null) return undefined;
     const id = Number(message.id);
     return (Number.isFinite(id) ? get().byMessage[id] : undefined) ?? message.redaction;
+  },
+
+  isRevealed: (id) => {
+    if (id == null) return false;
+    const num = Number(id);
+    return Number.isFinite(num) && !!get().revealed[num];
+  },
+
+  openPrompt: (message) => {
+    if (message?.id == null) return;
+    set({
+      prompt: {
+        open: true,
+        messageId: Number(message.id),
+        networkId: message.networkId ?? null,
+        target: message.target ?? '',
+        nick: message.nick ?? '',
+        text: message.text ?? '',
+      },
+    });
+  },
+
+  closePrompt: () => set({ prompt: { ...NO_PROMPT } }),
+
+  toggleRevealed: (id) => {
+    const key = Number(id);
+    if (!Number.isFinite(key)) return;
+    set((s) => {
+      const next = { ...s.revealed };
+      if (next[key]) delete next[key];
+      else next[key] = true;
+      return { revealed: next };
+    });
   },
 
   noteFromEvents: (events, networkId) => {
@@ -67,6 +133,7 @@ export const useRedactionsStore = create<RedactionsState>((set, get) => ({
     if (!Number.isFinite(id)) return;
     const redaction: Redaction = { by: frame.by, time: frame.time };
     if (frame.reason) redaction.reason = frame.reason;
+    if (typeof frame.text === 'string') redaction.text = frame.text;
     get().noteDeleted(id, redaction);
   },
 
@@ -90,5 +157,5 @@ export const useRedactionsStore = create<RedactionsState>((set, get) => ({
     }
   },
 
-  reset: () => set({ byMessage: {} }),
+  reset: () => set({ byMessage: {}, prompt: { ...NO_PROMPT }, revealed: {} }),
 }));

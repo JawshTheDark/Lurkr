@@ -3,15 +3,18 @@
 
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   ArrowDown,
   ArrowUp,
   Bookmark,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Lock,
-  MessageSquare,
   Reply,
   SmilePlus,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
@@ -24,7 +27,7 @@ import { useReactionsStore } from '../stores/reactions';
 import { useRedactionsStore } from '../stores/redactions';
 import { useBookmarksStore } from '../stores/bookmarks';
 import { useRepliesStore } from '../stores/replies';
-import { useThreadsStore } from '../stores/threads';
+import { useExpandedRunsStore, runKeys } from '../stores/expandedRuns';
 import { useUploadsStore } from '../stores/uploads';
 import { useAuthStore } from '../stores/auth';
 import { useRelayBotsStore } from '../stores/relayBots';
@@ -33,17 +36,27 @@ import { useDesktopUiStore } from '../stores/desktopUi';
 import { useScrollStateStore } from '../stores/scrollState';
 import { socketSend } from '../services/socketBus';
 import { formatTimestamp, formatDate } from '../utils/timestamp';
+import { userDate, userHour12 } from '../utils/userClock';
+import {
+  consolidateRows,
+  limitPhrase,
+  modePhrase,
+  type ConsolidationGroup,
+  type ConsolidationRow,
+} from '../utils/consolidate';
 import { copyTextToClipboard } from '../utils/clipboard';
 import { openExternalUrl } from '../lib/externalUrl';
 import { resolveThemedNickColor } from '../lib/nickTheme';
 import { theirTimeTitle } from '../utils/timeZone';
 import { buildIgnoreSubmenuItem } from '../lib/ignoreMenu';
 import { jumpToMessage } from '../lib/jumpToMessage';
-import { hiddenAsThreadReply } from '../lib/threadHide';
 import { setUnreadDividerShown } from '../lib/unreadDivider';
 import { replyExcerpt, stripReplyAddress } from '../utils/replyText';
 import { isChannelTarget } from '../shared/channels';
 import { currentLayoutValue } from '../shared/settingsRenames';
+import { describeMode } from '../shared/modeNarration';
+import { redactionLabel } from '../shared/redaction';
+import { eventMark, messageLogLine } from '../shared/logLine';
 import { LinkedText } from './LinkedText';
 import { MessageAttachments } from './MessageAttachments';
 import { ContextMenu, type ContextMenuItem } from './ContextMenu';
@@ -81,6 +94,8 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   const settingsValues = useSettingsStore((s) => s.values);
   const reactionsByMsg = useReactionsStore((s) => s.byMessage);
   const redactionsByMsg = useRedactionsStore((s) => s.byMessage);
+  const revealedByMsg = useRedactionsStore((s) => s.revealed);
+  const expandedRuns = useExpandedRunsStore((s) => s.runs);
   const bookmarkedIds = useBookmarksStore((s) => s.bookmarkedIds);
   const relayBotsByKey = useRelayBotsStore((s) => s.byKey);
   const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
@@ -96,6 +111,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     y: number;
     nick: string;
     relayBot?: string;
+    isNamedRelay?: boolean;
     isSelf: boolean;
   }>({ open: false, x: 0, y: 0, nick: '', isSelf: false });
   const [msgCtx, setMsgCtx] = useState<{
@@ -106,17 +122,19 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     linkUrl: string | null;
     channelTarget: string | null;
     msg?: BufferMessage;
+    effectiveType?: string;
     text?: string;
     displayNick?: string;
     displaySelf?: boolean;
     relayBot?: string;
+    relaySource?: string | null;
+    isNamedRelay?: boolean;
     isSystemEvent?: boolean;
     isRedacted?: boolean;
     isBookmarked?: boolean;
     canReplyRow?: boolean;
     canReactRow?: boolean;
     canDeleteRow?: boolean;
-    hasThread?: boolean;
   }>({ open: false, x: 0, y: 0, selectedText: '', linkUrl: null, channelTarget: null });
 
   const openChannelMenu = (
@@ -153,8 +171,26 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   const showTimestamps = settings.effective('look.message.timestamps') !== false;
   const use24h = settings.effective('look.message.timestamp_24h') !== false;
   const showSeconds = settings.effective('look.message.timestamp_seconds') === true;
+  const rawTimeFmt = settings.effective(
+    isCompactLayout ? 'look.buffer.time_format_modern' : 'look.buffer.time_format',
+  );
+  const timeFmt =
+    typeof rawTimeFmt === 'string'
+      ? rawTimeFmt
+      : use24h
+        ? showSeconds
+          ? 'HH:mm:ss'
+          : 'HH:mm'
+        : showSeconds
+          ? 'h:mm:ss a'
+          : 'h:mm a';
+  const hour12 = userHour12() ?? !use24h;
   const eventMode = String(settings.effective('chat.events.mode') || 'all');
-  const threadsEnabled = settings.effective('chat.threads.enabled') === true;
+  const actionItalic = settings.effective('look.action.italic') !== false;
+  const modeWords = settings.effective('chat.mode_words') !== false;
+  const consolidateEnabled =
+    eventMode !== 'none' && settings.effective('chat.consolidate_joins') !== false;
+  const consolidateMaxNames = Number(settings.effective('chat.consolidate_max_names') || 5);
   void settingsValues;
 
   const sup = tagSupport(netState);
@@ -167,9 +203,6 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     const nohi = new Set<BufferMessage>();
     for (const m of buffer.messages) {
       if (!buffer.detached && buffer.clearedBeforeId > 0 && m.id != null && m.id <= buffer.clearedBeforeId) {
-        continue;
-      }
-      if (threadsEnabled && (m as any).replyTo?.root && !(m as any).thread) {
         continue;
       }
       if (eventMode === 'none' && NOISE_TYPES.has(m.type)) continue;
@@ -195,7 +228,6 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     buffer.networkId,
     buffer.target,
     eventMode,
-    threadsEnabled,
     globalIgnores,
     byNetworkIgnores,
   ]);
@@ -347,17 +379,6 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
         return;
       }
 
-      const threadsHere = threadsEnabled && isChannelTarget(buffer.target);
-      const hiddenMsg = buffer.messages.find((x) => Number(x.id) === targetId);
-      if (hiddenMsg && hiddenAsThreadReply(hiddenMsg as any, threadsHere) && buffer.id != null) {
-        handledJumpNonceRef.current = jumpNonce;
-        useDesktopUiStore.getState().consumeMessageJump(jumpNonce);
-        useThreadsStore
-          .getState()
-          .open(buffer.id, String((hiddenMsg as any).replyTo.root), targetId);
-        return;
-      }
-
       if (attempts++ < JUMP_SCROLL_RETRY_FRAMES) {
         rafId = requestAnimationFrame(tryFindAndScroll);
       } else {
@@ -380,7 +401,6 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     buffer.networkId,
     buffer.messages,
     buffer.detached,
-    threadsEnabled,
   ]);
 
   const dividerAfterId = buffer.dividerAfterId ?? 0;
@@ -666,10 +686,175 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     }
     if (m.type === 'topic') return `${m.nick} changed the topic to: ${(m as any).topic ?? text}`;
     if (m.type === 'mode') return `${m.nick} set mode ${text}`;
+    if (m.type === 'invite') return `${m.nick} invited ${(m as any).invited || ''}`;
+    if (m.type === 'chghost') return `${m.nick} changed host${text ? ` to ${text}` : ''}`;
     return text;
   };
 
+  const eventColorFor = (type: string) => {
+    switch (type) {
+      case 'join':
+        return 'var(--event-join, var(--fg-muted))';
+      case 'part':
+      case 'quit':
+        return 'var(--event-part, var(--fg-muted))';
+      case 'kick':
+        return 'var(--event-kick, var(--fg-muted))';
+      case 'nick':
+        return 'var(--event-nick, var(--fg-muted))';
+      case 'mode':
+        return 'var(--event-mode, var(--fg-muted))';
+      case 'topic':
+        return 'var(--event-topic, var(--fg-muted))';
+      case 'action':
+        return 'var(--event-action, var(--fg))';
+      case 'notice':
+        return 'var(--event-notice, var(--fg-muted))';
+      case 'error':
+        return 'var(--event-error, var(--bad))';
+      case 'system':
+      case 'motd':
+      case 'e2e':
+      case 'ctcp':
+      case 'dcc':
+        return 'var(--event-system, var(--fg-muted))';
+      default:
+        return 'var(--event-other, var(--fg-muted))';
+    }
+  };
+
+  const openNickMenuAt = (
+    e: React.MouseEvent,
+    nick: string,
+    options?: { isSelf?: boolean; relayBot?: string; isNamedRelay?: boolean },
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setMsgCtx((c) => (c.open ? { ...c, open: false } : c));
+    const isSelf =
+      options?.isSelf ??
+      (buffer.networkId != null ? useNetworksStore.getState().isOwnNick(buffer.networkId, nick) : false);
+    setNickCtx({
+      open: true,
+      x: e.clientX,
+      y: e.clientY,
+      nick,
+      relayBot: options?.relayBot,
+      isNamedRelay: options?.isNamedRelay,
+      isSelf,
+    });
+  };
+
+  const renderInteractiveNick = (
+    nick: string,
+    opts?: { plain?: boolean; isSelf?: boolean; relayBot?: string; isNamedRelay?: boolean },
+  ) => {
+    if (!nick) return null;
+    const isSelf =
+      opts?.isSelf ??
+      (buffer.networkId != null ? useNetworksStore.getState().isOwnNick(buffer.networkId, nick) : false);
+    const color = opts?.plain
+      ? undefined
+      : resolveThemedNickColor(nick, isSelf, {
+          networkId: buffer.networkId,
+          relayed: Boolean(opts?.relayBot),
+        }) || undefined;
+    return (
+      <span
+        role="button"
+        tabIndex={0}
+        onClick={(e) =>
+          openNickMenuAt(e, nick, {
+            isSelf,
+            relayBot: opts?.relayBot,
+            isNamedRelay: opts?.isNamedRelay,
+          })
+        }
+        onContextMenu={(e) =>
+          openNickMenuAt(e, nick, {
+            isSelf,
+            relayBot: opts?.relayBot,
+            isNamedRelay: opts?.isNamedRelay,
+          })
+        }
+        style={{
+          color,
+          fontWeight: 600,
+          cursor: 'pointer',
+        }}
+      >
+        {nick}
+      </span>
+    );
+  };
+
+  type StreamMsgRow = {
+    kind: 'msg';
+    key: string | number;
+    m: {
+      id?: number | string | null;
+      type: string;
+      nick?: string;
+      newNick?: string;
+      time: string;
+      to?: string;
+      modes?: any;
+    };
+    raw: BufferMessage;
+    idx: number;
+  };
+  type StreamDividerRow =
+    | { kind: 'unread'; divider: 'unread'; key: string }
+    | { kind: 'date'; divider: 'date'; key: string; dateStr: string };
+  type StreamRow = StreamMsgRow | StreamDividerRow;
+
+  const streamRows: StreamRow[] = [];
   let lastDay = '';
+  for (let idx = 0; idx < visibleMessages.length; idx++) {
+    const m = visibleMessages[idx];
+    const timeStr = String((m as any).time || m.createdAt || '');
+    const day = timeStr ? formatDate(timeStr) : '';
+    if (day && day !== lastDay) {
+      lastDay = day;
+      streamRows.push({
+        kind: 'date',
+        divider: 'date',
+        key: `date:${day}:${idx}`,
+        dateStr: userDate(timeStr),
+      });
+    }
+    if (idx === unreadDividerBeforeIdx) {
+      streamRows.push({ kind: 'unread', divider: 'unread', key: 'unread-divider' });
+    }
+    streamRows.push({
+      kind: 'msg',
+      key: m.id ?? `local-${idx}`,
+      m: {
+        id: m.id,
+        type: m.type,
+        nick: m.nick,
+        newNick: (m as any).newNick,
+        time: timeStr,
+        to: (m as any).to,
+        modes: (m as any).modes,
+      },
+      raw: m,
+      idx,
+    });
+  }
+
+  const speakers = (buffer as any).speakers ? Object.keys((buffer as any).speakers) : [];
+  const finalRows: Array<StreamRow | ConsolidationRow> = consolidateEnabled
+    ? consolidateRows(streamRows, {
+        enabled: true,
+        maxNames: consolidateMaxNames,
+        recentSpeakers: speakers,
+        isExpanded: (rows) => {
+          const keys = runKeys(rows);
+          return expandedRuns.some((set) => keys.some((k) => set.has(k)));
+        },
+      })
+    : streamRows;
 
   return (
     <div
@@ -709,16 +894,149 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           </div>
         )}
 
-        {visibleMessages.map((m, idx) => {
-          const timeStr = String((m as any).time || m.createdAt || '');
-          const day = timeStr ? formatDate(timeStr) : '';
-          const showDay = day && day !== lastDay;
-          if (day) lastDay = day;
+        {finalRows.map((entry) => {
+          if ('divider' in entry && entry.divider === 'unread') {
+            return (
+              <div
+                key={entry.key}
+                ref={unreadDividerRef}
+                className="unread-divider"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '8px',
+                  margin: '6px 0',
+                  color: 'var(--unread-marker)',
+                  fontSize: '0.75em',
+                  fontWeight: 600,
+                }}
+              >
+                <div style={{ flex: 1, height: '1px', background: 'var(--unread-marker)' }} />
+                <span>New messages</span>
+                <div style={{ flex: 1, height: '1px', background: 'var(--unread-marker)' }} />
+              </div>
+            );
+          }
 
-          const isUnreadBoundary = idx === unreadDividerBeforeIdx;
+          if ('divider' in entry && entry.divider === 'date') {
+            return (
+              <div
+                key={entry.key}
+                className="date-divider"
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: '10px',
+                  margin: '10px 0',
+                  color: 'var(--date-marker)',
+                  fontSize: '0.78em',
+                }}
+              >
+                <div style={{ flex: 1, height: '1px', background: 'var(--date-marker)' }} />
+                <span>{entry.dateStr}</span>
+                <div style={{ flex: 1, height: '1px', background: 'var(--date-marker)' }} />
+              </div>
+            );
+          }
+
+          if ('consolidation' in entry && entry.consolidation) {
+            return (
+              <div
+                key={entry.key}
+                className="msg-row line type-cons"
+                data-cons-first-id={entry.firstId ?? undefined}
+                data-cons-last-id={entry.lastId ?? undefined}
+                style={{
+                  padding: isCompactLayout ? '2px 6px' : '4px 8px',
+                  borderRadius: '4px',
+                  display: 'flex',
+                  alignItems: 'baseline',
+                  gap: '8px',
+                  color: 'var(--event-other, var(--fg-muted))',
+                  fontSize: '0.9em',
+                  lineHeight: isCompactLayout ? 'var(--compact-line-height, 1.4)' : '1.45',
+                }}
+              >
+                {showTimestamps && entry.time && timeFmt && (
+                  <span
+                    style={{
+                      color: 'var(--time-fg)',
+                      fontSize: '0.78em',
+                      flexShrink: 0,
+                      fontVariantNumeric: 'tabular-nums',
+                    }}
+                  >
+                    {formatTimestamp(entry.time, timeFmt)}
+                  </span>
+                )}
+                <span style={{ color: 'var(--fg-muted)', flexShrink: 0 }}>--</span>
+                <span style={{ flex: 1, minWidth: 0 }}>
+                  {entry.groups.map((g: ConsolidationGroup, gi: number) => (
+                    <React.Fragment key={gi}>
+                      {gi > 0 && '; '}
+                      {g.visible.map((item: any, ii: number) => (
+                        <React.Fragment key={ii}>
+                          {ii > 0 && (ii === g.visible.length - 1 && g.hidden === 0 ? ' and ' : ', ')}
+                          {g.kind === 'renamed' ? (
+                            <>
+                              {renderInteractiveNick(item.from)} {'→'} {renderInteractiveNick(item.to)}
+                            </>
+                          ) : (
+                            renderInteractiveNick(item.nick)
+                          )}
+                        </React.Fragment>
+                      ))}
+                      {g.hidden > 0 && `, and ${g.hidden} ${g.hidden === 1 ? 'other' : 'others'}`}
+                      {g.kind === 'joined' && ' joined'}
+                      {g.kind === 'left' && ' left'}
+                      {g.kind === 'reconnected' && ' reconnected'}
+                      {g.kind === 'joinedAndLeft' && ' joined briefly'}
+                      {g.kind === 'rehosted' && ' changed host'}
+                      {(g.kind === 'limitSet' || g.kind === 'limitRemoved') && limitPhrase(g, modeWords)}
+                      {g.letter && modePhrase(g, modeWords)}
+                    </React.Fragment>
+                  ))}
+                  <button
+                    type="button"
+                    className="cons-toggle"
+                    aria-expanded={!!entry.expanded}
+                    aria-label="Each event"
+                    title={entry.expanded ? 'Hide each event' : 'Show each event'}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      const keys = runKeys(entry.rows as { key: string | number }[]);
+                      useExpandedRunsStore.getState().setRuns((prev) =>
+                        entry.expanded
+                          ? prev.filter((set) => !keys.some((k) => set.has(k)))
+                          : [...prev, new Set(keys)],
+                      );
+                    }}
+                    style={{
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      verticalAlign: 'middle',
+                      marginLeft: '4px',
+                      padding: '1px 3px',
+                      borderRadius: '4px',
+                      border: '1px solid transparent',
+                      background: 'transparent',
+                      color: 'var(--fg-muted)',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {entry.expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                  </button>
+                </span>
+              </div>
+            );
+          }
+
+          const { raw: m, idx } = entry as StreamMsgRow;
+          const timeStr = String((m as any).time || m.createdAt || '');
 
           const redaction = useRedactionsStore.getState().get(m as any);
           void redactionsByMsg;
+          void revealedByMsg;
           void relayBotsByKey;
           void nickMetaByKey;
           void netState?.userMetadata;
@@ -731,8 +1049,12 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
             m.type === 'motd' ||
             m.type === 'system' ||
             m.type === 'e2e' ||
-            m.type === 'ctcp';
+            m.type === 'ctcp' ||
+            m.type === 'dcc' ||
+            m.type === 'invite' ||
+            m.type === 'error';
 
+          const isNamedRelay = Boolean((m as any).relay);
           const relayed =
             buffer.networkId != null
               ? useRelayBotsStore.getState().unwrap(buffer.networkId, {
@@ -740,13 +1062,18 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                   nick: m.nick,
                   self: !!(m as any).self,
                   text: String((m as any).text ?? m.body ?? ''),
+                  relay: (m as any).relay,
+                  redaction: redaction ?? null,
                 })
               : null;
+          const effectiveType = relayed?.action ? 'action' : m.type;
           const displayNick = relayed ? relayed.nick : m.nick || '';
-          const displaySelf = relayed
-            ? useNetworksStore.getState().isOwnNick(buffer.networkId, relayed.nick)
-            : !!(m as any).self;
-          const relayBot = relayed ? m.nick : undefined;
+          const displaySelf = isNamedRelay
+            ? false
+            : relayed
+              ? useNetworksStore.getState().isOwnNick(buffer.networkId, relayed.nick)
+              : !!(m as any).self;
+          const relayBot = relayed ? (relayed.bot ?? m.nick) : undefined;
           const relaySource = relayed ? relayed.source : null;
           const authorMeta =
             buffer.networkId != null && displayNick && !relayed
@@ -757,8 +1084,8 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           const shownNickLabel =
             showDisplayNames && authorMeta?.displayName ? authorMeta.displayName : displayNick;
           const authorTimeTooltip =
-            authorMeta?.tz && !isSystemEvent && timeStr
-              ? theirTimeTitle(shownNickLabel || displayNick, timeStr, authorMeta.tz, !use24h)
+            authorMeta?.tz && !isSystemEvent && timeStr && !relayBot
+              ? theirTimeTitle(shownNickLabel || displayNick, timeStr, authorMeta.tz, hour12)
               : undefined;
 
           const replyTo = (m as any).replyTo;
@@ -769,8 +1096,15 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           const parentNick = parentRelayed ? parentRelayed.nick : replyTo?.parent?.nick;
           const parentText = parentRelayed ? parentRelayed.text : replyTo?.parent?.text;
 
+          let deletedWords = redaction?.text;
+          if (relayed && deletedWords != null) deletedWords = relayed.text;
+          const revealedText =
+            redaction && deletedWords != null && m.id != null && !!revealedByMsg[Number(m.id)]
+              ? deletedWords
+              : undefined;
+
           let text = relayed ? relayed.text : renderMessageText(m);
-          if (replyTo?.parent && m.type === 'message' && parentNick) {
+          if (replyTo?.parent && effectiveType === 'message' && parentNick) {
             const stripped = stripReplyAddress(text, parentNick);
             text =
               stripped === text && parentRelayed && replyTo.parent.nick
@@ -778,14 +1112,27 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                 : stripped;
           }
 
-          const threadStats = (m as any).thread;
           const isHighlight = !!(m as any).matched && !nohilightIds.has(m);
           const isAlt = idx % 2 === 1;
           const isJumpGlow = glowTarget != null && m.id != null && Number(m.id) === glowTarget.messageId;
           const isVirtualTarget = buffer.target.startsWith(':');
           const keptNotice = Boolean((m as any).sentTo && (m as any).self && m.type === 'notice');
-          const canReplyRow = !isSystemEvent && !redaction && m.id != null && sup.reply && buffer.networkId != null && !isVirtualTarget;
-          const canReactRow = !isSystemEvent && !redaction && m.id != null && sup.react && !isVirtualTarget;
+          const isPrivate = Boolean((m as any).private);
+          const canReplyRow =
+            !isSystemEvent &&
+            !redaction &&
+            !isPrivate &&
+            m.id != null &&
+            sup.reply &&
+            buffer.networkId != null &&
+            !isVirtualTarget;
+          const canReactRow =
+            !isSystemEvent &&
+            !redaction &&
+            !isPrivate &&
+            m.id != null &&
+            sup.react &&
+            !isVirtualTarget;
           const canDeleteRow =
             !isSystemEvent &&
             !redaction &&
@@ -795,413 +1142,437 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
             buffer.networkId != null &&
             (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
             (!isVirtualTarget || keptNotice);
-          const hasThread =
-            !isSystemEvent &&
-            !redaction &&
-            threadsEnabled &&
-            !isVirtualTarget &&
-            buffer.id != null &&
-            Boolean((m as any).msgid);
+
+          const bodyColor =
+            m.type === 'e2e' && (m as any).level === 'warn'
+              ? 'var(--warn)'
+              : isSystemEvent
+                ? eventColorFor(effectiveType)
+                : isHighlight
+                  ? 'var(--highlight-fg, var(--fg))'
+                  : displaySelf
+                    ? 'var(--self-fg, var(--fg))'
+                    : effectiveType === 'action' || effectiveType === 'notice'
+                      ? eventColorFor(effectiveType)
+                      : isAlt
+                        ? 'var(--alt-fg)'
+                        : 'var(--fg)';
 
           return (
-            <React.Fragment key={m.id ?? `local-${idx}`}>
-              {isUnreadBoundary && (
+            <div
+              key={entry.key}
+              data-msg-id={m.id != null ? String(m.id) : undefined}
+              className={`msg-row ${isAlt ? 'msg-alt' : ''} ${isHighlight ? 'msg-highlight' : ''} ${isJumpGlow ? 'msg-jump-glow' : ''}`}
+              onContextMenu={(e) =>
+                openChannelMenu(e, {
+                  msg: m,
+                  effectiveType,
+                  text,
+                  displayNick,
+                  displaySelf,
+                  relayBot,
+                  relaySource,
+                  isNamedRelay,
+                  isSystemEvent,
+                  isRedacted: Boolean(redaction),
+                  isBookmarked,
+                  canReplyRow,
+                  canReactRow,
+                  canDeleteRow,
+                })
+              }
+              style={{
+                position: 'relative',
+                padding: isCompactLayout ? '2px 6px' : '6px 8px',
+                borderRadius: '4px',
+                ...(isJumpGlow
+                  ? {}
+                  : {
+                      background: isHighlight
+                        ? 'var(--highlight-bg, color-mix(in srgb, var(--buffer-highlight) 12%, transparent))'
+                        : isAlt
+                          ? 'var(--alt-bg)'
+                          : 'transparent',
+                      borderLeft: isHighlight ? '3px solid var(--buffer-highlight)' : '3px solid transparent',
+                    }),
+                lineHeight: isCompactLayout ? 'var(--compact-line-height, 1.4)' : '1.45',
+              }}
+              onMouseEnter={(e) => {
+                const actions = e.currentTarget.querySelector('.msg-hover-actions') as HTMLElement | null;
+                if (actions) actions.style.opacity = '1';
+              }}
+              onMouseLeave={(e) => {
+                const actions = e.currentTarget.querySelector('.msg-hover-actions') as HTMLElement | null;
+                if (actions) actions.style.opacity = '0';
+              }}
+            >
+              {replyTo?.parent && (
                 <div
-                  ref={unreadDividerRef}
-                  className="unread-divider"
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    margin: '6px 0',
-                    color: 'var(--bad)',
-                    fontSize: '0.75em',
-                    fontWeight: 600,
-                  }}
-                >
-                  <div style={{ flex: 1, height: '1px', background: 'var(--bad)' }} />
-                  <span>New messages</span>
-                  <div style={{ flex: 1, height: '1px', background: 'var(--bad)' }} />
-                </div>
-              )}
-
-              {showDay && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '10px',
-                    margin: '10px 0',
-                    color: 'var(--fg-muted)',
-                    fontSize: '0.78em',
-                  }}
-                >
-                  <div style={{ flex: 1, height: '1px', background: 'var(--border)' }} />
-                  <span>{day}</span>
-                  <div style={{ flex: 1, height: '1px', background: 'var(--border)' }} />
-                </div>
-              )}
-
-              <div
-                data-msg-id={m.id != null ? String(m.id) : undefined}
-                className={`msg-row ${isAlt ? 'msg-alt' : ''} ${isHighlight ? 'msg-highlight' : ''} ${isJumpGlow ? 'msg-jump-glow' : ''}`}
-                onContextMenu={(e) =>
-                  openChannelMenu(e, {
-                    msg: m,
-                    text,
-                    displayNick,
-                    displaySelf,
-                    relayBot,
-                    isSystemEvent,
-                    isRedacted: Boolean(redaction),
-                    isBookmarked,
-                    canReplyRow,
-                    canReactRow,
-                    canDeleteRow,
-                    hasThread,
-                  })
-                }
-                style={{
-                  position: 'relative',
-                  padding: isCompactLayout ? '2px 6px' : '6px 8px',
-                  borderRadius: '4px',
-                  ...(isJumpGlow
-                    ? {}
-                    : {
-                        background: isHighlight
-                          ? 'color-mix(in srgb, var(--buffer-highlight) 12%, transparent)'
-                          : isAlt
-                            ? 'var(--alt-bg)'
-                            : 'transparent',
-                        borderLeft: isHighlight ? '3px solid var(--buffer-highlight)' : '3px solid transparent',
-                      }),
-                  lineHeight: isCompactLayout ? 'var(--compact-line-height, 1.4)' : '1.45',
-                }}
-                onMouseEnter={(e) => {
-                  const actions = e.currentTarget.querySelector('.msg-hover-actions') as HTMLElement | null;
-                  if (actions) actions.style.opacity = '1';
-                }}
-                onMouseLeave={(e) => {
-                  const actions = e.currentTarget.querySelector('.msg-hover-actions') as HTMLElement | null;
-                  if (actions) actions.style.opacity = '0';
-                }}
-              >
-                {replyTo?.parent && (
-                  <div
-                    role={replyTo.parent.id != null ? 'button' : undefined}
-                    tabIndex={replyTo.parent.id != null ? 0 : undefined}
-                    title={replyTo.parent.id != null ? 'Jump to replied message' : undefined}
-                    onClick={
-                      replyTo.parent.id != null
-                        ? () =>
+                  role={replyTo.parent.id != null ? 'button' : undefined}
+                  tabIndex={replyTo.parent.id != null ? 0 : undefined}
+                  title={replyTo.parent.id != null ? 'Jump to replied message' : undefined}
+                  onClick={
+                    replyTo.parent.id != null
+                      ? () =>
+                          jumpToMessage({
+                            networkId: buffer.networkId,
+                            target: buffer.target,
+                            messageId: Number(replyTo.parent.id),
+                          })
+                      : undefined
+                  }
+                  onKeyDown={
+                    replyTo.parent.id != null
+                      ? (e) => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
                             jumpToMessage({
                               networkId: buffer.networkId,
                               target: buffer.target,
                               messageId: Number(replyTo.parent.id),
-                            })
-                        : undefined
-                    }
-                    onKeyDown={
-                      replyTo.parent.id != null
-                        ? (e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              jumpToMessage({
-                                networkId: buffer.networkId,
-                                target: buffer.target,
-                                messageId: Number(replyTo.parent.id),
-                              });
-                            }
+                            });
                           }
-                        : undefined
-                    }
+                        }
+                      : undefined
+                  }
+                  style={{
+                    fontSize: '0.8em',
+                    color: 'var(--fg-muted)',
+                    paddingLeft: '8px',
+                    borderLeft: '2px solid var(--border)',
+                    marginBottom: '2px',
+                    whiteSpace: 'nowrap',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    cursor: replyTo.parent.id != null ? 'pointer' : 'default',
+                  }}
+                >
+                  ↩ <strong>{parentNick}</strong>: {parentText}
+                </div>
+              )}
+
+              <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
+                {showTimestamps && timeStr && timeFmt && (
+                  <span
+                    title={authorTimeTooltip}
                     style={{
-                      fontSize: '0.8em',
-                      color: 'var(--fg-muted)',
-                      paddingLeft: '8px',
-                      borderLeft: '2px solid var(--border)',
-                      marginBottom: '2px',
-                      whiteSpace: 'nowrap',
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      cursor: replyTo.parent.id != null ? 'pointer' : 'default',
+                      color: 'var(--time-fg)',
+                      fontSize: '0.78em',
+                      flexShrink: 0,
+                      fontVariantNumeric: 'tabular-nums',
                     }}
                   >
-                    ↩ <strong>{parentNick}</strong>: {parentText}
-                  </div>
+                    {formatTimestamp(timeStr, timeFmt)}
+                  </span>
                 )}
 
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px' }}>
-                  {showTimestamps && timeStr && (
-                    <span
-                      title={authorTimeTooltip}
-                      style={{
-                        color: 'var(--fg-muted)',
-                        fontSize: '0.78em',
-                        flexShrink: 0,
-                        fontVariantNumeric: 'tabular-nums',
-                      }}
-                    >
-                      {formatTimestamp(
-                        timeStr,
-                        use24h
-                          ? showSeconds
-                            ? 'HH:mm:ss'
-                            : 'HH:mm'
-                          : showSeconds
-                            ? 'h:mm:ss a'
-                            : 'h:mm a',
-                      )}
-                    </span>
-                  )}
-
-                  <div style={{ flex: 1, minWidth: 0 }}>
-                    <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
-                      {!isSystemEvent && displayNick && (
-                        <span
-                          role="button"
-                          tabIndex={0}
-                          title={relayBot ? `Relayed via ${relayBot}` : displayNick}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setMsgCtx((c) => (c.open ? { ...c, open: false } : c));
-                            setNickCtx({
-                              open: true,
-                              x: e.clientX,
-                              y: e.clientY,
-                              nick: displayNick,
-                              relayBot,
-                              isSelf: displaySelf,
-                            });
-                          }}
-                          onContextMenu={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            setMsgCtx((c) => (c.open ? { ...c, open: false } : c));
-                            setNickCtx({
-                              open: true,
-                              x: e.clientX,
-                              y: e.clientY,
-                              nick: displayNick,
-                              relayBot,
-                              isSelf: displaySelf,
-                            });
-                          }}
-                          style={{
-                            color:
-                              resolveThemedNickColor(displayNick, displaySelf, {
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ display: 'flex', alignItems: 'baseline', gap: '8px', flexWrap: 'wrap' }}>
+                    {!isSystemEvent && displayNick && (
+                      <span
+                        role="button"
+                        tabIndex={0}
+                        title={relayBot ? `Relayed via ${relayBot}` : displayNick}
+                        onClick={(e) =>
+                          openNickMenuAt(e, displayNick, {
+                            isSelf: displaySelf,
+                            relayBot,
+                            isNamedRelay,
+                          })
+                        }
+                        onContextMenu={(e) =>
+                          openNickMenuAt(e, displayNick, {
+                            isSelf: displaySelf,
+                            relayBot,
+                            isNamedRelay,
+                          })
+                        }
+                        style={{
+                          color: isNamedRelay
+                            ? undefined
+                            : resolveThemedNickColor(displayNick, displaySelf, {
                                 networkId: buffer.networkId,
                                 relayed: Boolean(relayed),
                               }) || undefined,
-                            fontWeight: 600,
-                            flexShrink: 0,
+                          fontWeight: 600,
+                          fontStyle: effectiveType === 'action' && actionItalic ? 'italic' : 'normal',
+                          flexShrink: 0,
+                          cursor: 'pointer',
+                        }}
+                      >
+                        {effectiveType === 'action' ? `* ${shownNickLabel}` : `<${shownNickLabel}>`}
+                      </span>
+                    )}
+
+                    <span
+                      style={{
+                        color: bodyColor,
+                        fontStyle:
+                          effectiveType === 'action'
+                            ? actionItalic
+                              ? 'italic'
+                              : 'normal'
+                            : redaction
+                              ? 'italic'
+                              : 'normal',
+                        opacity: redaction ? 0.65 : 1,
+                        wordBreak: 'break-word',
+                        flex: 1,
+                        minWidth: 0,
+                      }}
+                    >
+                      {!redaction && (m as any).fish && (
+                        <span
+                          title="Encrypted with FiSH"
+                          style={{ color: 'var(--ok)', marginRight: '5px' }}
+                        >
+                          <Lock
+                            className="w-3 h-3 inline align-[-1px]"
+                            aria-label="Encrypted with FiSH"
+                          />
+                        </span>
+                      )}
+                      {!redaction && (m as any).fishPlain && (
+                        <span
+                          className="status-to"
+                          title="This buffer has a FiSH key, and this line was not encrypted."
+                          style={{
+                            color: 'var(--warn)',
+                            fontSize: '0.82em',
+                            marginRight: '5px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                          }}
+                        >
+                          <Unlock size={11} aria-hidden="true" />
+                          (not encrypted)
+                        </span>
+                      )}
+                      {!redaction && (m as any).fishFailed && (
+                        <span
+                          className="status-to"
+                          title="Encrypted with FiSH, and cut short on the way. It can't be read."
+                          style={{
+                            color: 'var(--bad)',
+                            fontSize: '0.82em',
+                            marginRight: '5px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '3px',
+                          }}
+                        >
+                          <AlertTriangle size={11} aria-hidden="true" />
+                          (could not decrypt)
+                        </span>
+                      )}
+                      {!redaction && isPrivate && (
+                        <span
+                          className="status-to"
+                          title="Sent to you privately. Nobody else in the channel saw it."
+                          style={{ color: 'var(--fg-muted)', fontSize: '0.82em', marginRight: '5px' }}
+                        >
+                          (only visible to you)
+                        </span>
+                      )}
+                      {relaySource && !redaction && (
+                        <span
+                          className="relay-via"
+                          title={relayBot ? `Relayed via ${relayBot}` : undefined}
+                          style={{ color: 'var(--fg-muted)', marginRight: '5px', fontSize: '0.88em' }}
+                        >
+                          [{relaySource}]
+                        </span>
+                      )}
+                      {redaction ? (
+                        <>
+                          <span>{redactionLabel(redaction, relayBot ?? m.nick)}</span>
+                          {deletedWords != null && m.id != null && (
+                            <button
+                              type="button"
+                              className="cons-toggle"
+                              aria-expanded={revealedText != null}
+                              aria-label="What it said"
+                              title={revealedText != null ? 'Hide what it said' : 'Show what it said'}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                useRedactionsStore.getState().toggleRevealed(Number(m.id!));
+                              }}
+                              style={{
+                                display: 'inline-flex',
+                                alignItems: 'center',
+                                verticalAlign: 'middle',
+                                marginLeft: '4px',
+                                padding: '1px 3px',
+                                borderRadius: '4px',
+                                border: '1px solid transparent',
+                                background: 'transparent',
+                                color: 'var(--fg-muted)',
+                                cursor: 'pointer',
+                              }}
+                            >
+                              {revealedText != null ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            </button>
+                          )}
+                          {revealedText != null && (
+                            <div
+                              className="deleted-words"
+                              style={{
+                                marginTop: '3px',
+                                paddingLeft: '8px',
+                                borderLeft: '2px solid var(--border)',
+                                color: 'var(--fg-muted)',
+                                fontStyle: effectiveType === 'action' && actionItalic ? 'italic' : 'normal',
+                                opacity: 0.9,
+                              }}
+                            >
+                              {effectiveType === 'action' && relayed ? `${displayNick} ` : ''}
+                              <LinkedText text={revealedText} networkId={buffer.networkId} />
+                            </div>
+                          )}
+                        </>
+                      ) : m.type === 'mode' ? (
+                        <>
+                          {renderInteractiveNick(m.nick || '')}
+                          {describeMode((m as any).modes, String((m as any).text ?? ''), modeWords).map(
+                            (seg, si) =>
+                              seg.t === 'nick' ? (
+                                <React.Fragment key={si}>{renderInteractiveNick(seg.nick)}</React.Fragment>
+                              ) : (
+                                <React.Fragment key={si}>{seg.text}</React.Fragment>
+                              ),
+                          )}
+                        </>
+                      ) : (
+                        <LinkedText text={text} networkId={buffer.networkId} />
+                      )}
+                    </span>
+                  </div>
+
+                  {!redaction && (effectiveType === 'message' || effectiveType === 'action') && (
+                    <MessageAttachments text={text} />
+                  )}
+
+                  {reactionGroups.length > 0 && !redaction && (
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '4px' }}>
+                      {reactionGroups.map((g) => (
+                        <button
+                          key={g.value}
+                          type="button"
+                          title={g.nicks.join(', ')}
+                          onClick={() => {
+                            if (buffer.networkId != null && m.id != null) {
+                              useReactionsStore
+                                .getState()
+                                .toggle(buffer.networkId, buffer.target, Number(m.id), g.value);
+                            }
+                          }}
+                          style={{
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '4px',
+                            padding: '1px 6px',
+                            borderRadius: '10px',
+                            border: `1px solid ${g.mine ? 'var(--accent)' : 'var(--border)'}`,
+                            background: g.mine ? 'rgba(100,150,255,0.12)' : 'var(--bg-soft)',
+                            color: 'var(--fg)',
+                            fontSize: '0.78em',
                             cursor: 'pointer',
                           }}
                         >
-                          {m.type === 'action' ? `* ${shownNickLabel}` : `<${shownNickLabel}>`}
-                        </span>
-                      )}
-
-                      <span
-                        style={{
-                          color:
-                            m.type === 'e2e' && (m as any).level === 'warn'
-                              ? 'var(--warn)'
-                              : isSystemEvent
-                                ? 'var(--fg-muted)'
-                                : isAlt && !isHighlight
-                                  ? 'var(--alt-fg)'
-                                  : 'var(--fg)',
-                          fontStyle: m.type === 'action' || redaction ? 'italic' : 'normal',
-                          opacity: redaction ? 0.6 : 1,
-                          wordBreak: 'break-word',
-                          flex: 1,
-                          minWidth: 0,
-                        }}
-                      >
-                        {(m as any).e2e && !redaction && (
-                          <span title="End-to-end encrypted (RPE2E)">
-                            <Lock
-                              className="w-3 h-3 inline mr-1 opacity-65 align-[-1px]"
-                              aria-label="End-to-end encrypted"
-                            />
-                          </span>
-                        )}
-                        {relaySource && !redaction && (
-                          <span
-                            className="relay-via"
-                            title={relayBot ? `Relayed via ${relayBot}` : undefined}
-                            style={{ color: 'var(--fg-muted)', marginRight: '5px', fontSize: '0.88em' }}
-                          >
-                            [{relaySource}]
-                          </span>
-                        )}
-                        {redaction ? (
-                          `[message deleted by ${redaction.by}${redaction.reason ? `: ${redaction.reason}` : ''}]`
-                        ) : (
-                          <LinkedText text={text} networkId={buffer.networkId} />
-                        )}
-                      </span>
+                          <span>{g.value}</span>
+                          <span>{g.nicks.length}</span>
+                        </button>
+                      ))}
                     </div>
-
-                    {!redaction && (m.type === 'message' || m.type === 'action') && (
-                      <MessageAttachments text={text} />
-                    )}
-
-                    {(reactionGroups.length > 0 || (threadsEnabled && threadStats?.count > 0)) && (
-                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: '4px', marginTop: '4px' }}>
-                        {reactionGroups.map((g) => (
-                          <button
-                            key={g.value}
-                            type="button"
-                            title={g.nicks.join(', ')}
-                            onClick={() => {
-                              if (buffer.networkId != null && m.id != null) {
-                                useReactionsStore
-                                  .getState()
-                                  .toggle(buffer.networkId, buffer.target, Number(m.id), g.value);
-                              }
-                            }}
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              padding: '1px 6px',
-                              borderRadius: '10px',
-                              border: `1px solid ${g.mine ? 'var(--accent)' : 'var(--border)'}`,
-                              background: g.mine ? 'rgba(100,150,255,0.12)' : 'var(--bg-soft)',
-                              color: 'var(--fg)',
-                              fontSize: '0.78em',
-                              cursor: 'pointer',
-                            }}
-                          >
-                            <span>{g.value}</span>
-                            <span>{g.nicks.length}</span>
-                          </button>
-                        ))}
-                        {threadsEnabled && threadStats?.count > 0 && buffer.id != null && (m as any).msgid && (
-                          <button
-                            type="button"
-                            onClick={() => useThreadsStore.getState().open(buffer.id!, (m as any).msgid)}
-                            style={{
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: '4px',
-                              padding: '1px 8px',
-                              borderRadius: '10px',
-                              border: '1px solid var(--border)',
-                              background: 'var(--bg-soft)',
-                              color: 'var(--link)',
-                              fontSize: '0.78em',
-                              cursor: 'pointer',
-                            }}
-                          >
-                            <MessageSquare size={11} />
-                            {threadStats.count} {threadStats.count === 1 ? 'reply' : 'replies'}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
+                  )}
                 </div>
-
-                {!isSystemEvent && !redaction && m.id != null && (
-                  <div
-                    className="msg-hover-actions"
-                    style={{
-                      position: 'absolute',
-                      top: '-10px',
-                      right: '8px',
-                      opacity: 0,
-                      transition: 'opacity 0.12s',
-                      display: 'flex',
-                      gap: '2px',
-                      background: 'var(--bg-soft)',
-                      border: '1px solid var(--border)',
-                      borderRadius: '5px',
-                      padding: '2px',
-                    }}
-                  >
-                    {canReplyRow && (
-                      <button
-                        type="button"
-                        title="Reply"
-                        className="icon-btn"
-                        onClick={() =>
-                          useRepliesStore.getState().start(bufKeyStr, {
-                            messageId: Number(m.id),
-                            nick: displayNick,
-                            type: m.type,
-                            text: replyExcerpt(text),
-                            self: displaySelf,
-                          })
-                        }
-                      >
-                        <Reply size={13} />
-                      </button>
-                    )}
-                    {canReactRow && (
-                      <button
-                        type="button"
-                        title="Add reaction"
-                        className="icon-btn"
-                        onClick={() => onOpenReactionPicker(m)}
-                      >
-                        <SmilePlus size={13} />
-                      </button>
-                    )}
-                    {hasThread && (
-                      <button
-                        type="button"
-                        title="Open thread"
-                        className="icon-btn"
-                        onClick={() => {
-                          useThreadsStore.getState().setWantComposer(true);
-                          useThreadsStore.getState().open(buffer.id!, (m as any).msgid);
-                        }}
-                      >
-                        <MessageSquare size={13} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      title={isBookmarked ? 'Remove bookmark' : 'Bookmark'}
-                      className="icon-btn"
-                      style={{ color: isBookmarked ? 'var(--accent)' : undefined }}
-                      onClick={() => void useBookmarksStore.getState().toggle(Number(m.id))}
-                    >
-                      <Bookmark size={13} fill={isBookmarked ? 'currentColor' : 'none'} />
-                    </button>
-                    <button
-                      type="button"
-                      title="Copy text"
-                      className="icon-btn"
-                      onClick={() => void copyTextToClipboard(text)}
-                    >
-                      <Copy size={13} />
-                    </button>
-                    {canDeleteRow && (
-                      <button
-                        type="button"
-                        title="Delete message"
-                        className="icon-btn"
-                        style={{ color: 'var(--bad)' }}
-                        onClick={() =>
-                          socketSend({
-                            type: 'redact',
-                            networkId: buffer.networkId,
-                            target: (m as any).sentTo?.target || buffer.target,
-                            messageId: Number(m.id),
-                          })
-                        }
-                      >
-                        <Trash2 size={13} />
-                      </button>
-                    )}
-                  </div>
-                )}
               </div>
-            </React.Fragment>
+
+              {!isSystemEvent && !redaction && m.id != null && (
+                <div
+                  className="msg-hover-actions"
+                  style={{
+                    position: 'absolute',
+                    top: '-10px',
+                    right: '8px',
+                    opacity: 0,
+                    transition: 'opacity 0.12s',
+                    display: 'flex',
+                    gap: '2px',
+                    background: 'var(--bg-soft)',
+                    border: '1px solid var(--border)',
+                    borderRadius: '5px',
+                    padding: '2px',
+                  }}
+                >
+                  {canReplyRow && (
+                    <button
+                      type="button"
+                      title="Reply"
+                      className="icon-btn"
+                      onClick={() =>
+                        useRepliesStore.getState().start(bufKeyStr, {
+                          messageId: Number(m.id),
+                          nick: displayNick,
+                          type: effectiveType,
+                          text: replyExcerpt(text),
+                          self: displaySelf,
+                        })
+                      }
+                    >
+                      <Reply size={13} />
+                    </button>
+                  )}
+                  {canReactRow && (
+                    <button
+                      type="button"
+                      title="Add reaction"
+                      className="icon-btn"
+                      onClick={() => onOpenReactionPicker(m)}
+                    >
+                      <SmilePlus size={13} />
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    title={isBookmarked ? 'Remove bookmark' : 'Bookmark'}
+                    className="icon-btn"
+                    style={{ color: isBookmarked ? 'var(--accent)' : undefined }}
+                    onClick={() => void useBookmarksStore.getState().toggle(Number(m.id))}
+                  >
+                    <Bookmark size={13} fill={isBookmarked ? 'currentColor' : 'none'} />
+                  </button>
+                  <button
+                    type="button"
+                    title="Copy text"
+                    className="icon-btn"
+                    onClick={() => void copyTextToClipboard(text)}
+                  >
+                    <Copy size={13} />
+                  </button>
+                  {canDeleteRow && (
+                    <button
+                      type="button"
+                      title="Delete message"
+                      className="icon-btn"
+                      style={{ color: 'var(--bad)' }}
+                      onClick={() =>
+                        useRedactionsStore.getState().openPrompt({
+                          id: Number(m.id),
+                          networkId: buffer.networkId,
+                          target: (m as any).sentTo?.target || buffer.target,
+                          nick: displayNick || m.nick || '',
+                          text: String((m as any).text ?? m.body ?? ''),
+                        })
+                      }
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
           );
         })}
 
@@ -1217,15 +1588,12 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                   display: 'flex',
                   alignItems: 'baseline',
                   gap: '8px',
-                  fontStyle: p.kind === 'action' ? 'italic' : 'normal',
+                  fontStyle: p.kind === 'action' && actionItalic ? 'italic' : 'normal',
                 }}
               >
-                {showTimestamps && p.at && (
-                  <span style={{ color: 'var(--fg-muted)', fontSize: '0.78em', flexShrink: 0 }}>
-                    {formatTimestamp(
-                      p.at,
-                      use24h ? (showSeconds ? 'HH:mm:ss' : 'HH:mm') : showSeconds ? 'h:mm:ss a' : 'h:mm a',
-                    )}
+                {showTimestamps && p.at && timeFmt && (
+                  <span style={{ color: 'var(--time-fg)', fontSize: '0.78em', flexShrink: 0 }}>
+                    {formatTimestamp(p.at, timeFmt)}
                   </span>
                 )}
                 <span
@@ -1239,7 +1607,14 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                 >
                   {p.kind === 'action' ? `* ${netState?.nick || 'you'}` : `<${netState?.nick || 'you'}>`}
                 </span>
-                <span style={{ color: 'var(--fg)', wordBreak: 'break-word', flex: 1, minWidth: 0 }}>
+                <span
+                  style={{
+                    color: 'var(--self-fg, var(--fg))',
+                    wordBreak: 'break-word',
+                    flex: 1,
+                    minWidth: 0,
+                  }}
+                >
                   {p.text}
                 </span>
                 <span style={{ fontSize: '0.75em', color: 'var(--fg-muted)', flexShrink: 0 }}>
@@ -1274,25 +1649,27 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           if (nickCtx.relayBot && nid != null) {
             const innerMarked = useRelayBotsStore.getState().isRelay(nid, nickCtx.nick);
             const outerMarked = useRelayBotsStore.getState().isRelay(nid, nickCtx.relayBot);
-            items.push(
-              { divider: true },
-              {
-                label: innerMarked ? `Unmark relay bot (${nickCtx.nick})` : 'Mark relay bot',
-                onClick: () =>
-                  useRelayBotsStore.getState().setRelay(nid, nickCtx.nick, !innerMarked),
-              },
-              {
-                label: outerMarked
-                  ? `Unmark ${nickCtx.relayBot} as relay bot`
-                  : `Mark ${nickCtx.relayBot} as relay bot`,
-                onClick: () =>
-                  useRelayBotsStore.getState().setRelay(nid, nickCtx.relayBot!, !outerMarked),
-              },
-              {
-                label: `View Bot Profile (${nickCtx.relayBot})…`,
-                onClick: () => useWhoisStore.getState().request(nid, nickCtx.relayBot!),
-              },
-            );
+            items.push({ divider: true });
+            if (!nickCtx.isNamedRelay) {
+              items.push(
+                {
+                  label: innerMarked ? `Unmark relay bot (${nickCtx.nick})` : 'Mark relay bot',
+                  onClick: () =>
+                    useRelayBotsStore.getState().setRelay(nid, nickCtx.nick, !innerMarked),
+                },
+                {
+                  label: outerMarked
+                    ? `Unmark ${nickCtx.relayBot} as relay bot`
+                    : `Mark ${nickCtx.relayBot} as relay bot`,
+                  onClick: () =>
+                    useRelayBotsStore.getState().setRelay(nid, nickCtx.relayBot!, !outerMarked),
+                },
+              );
+            }
+            items.push({
+              label: `View Bot Profile (${nickCtx.relayBot})…`,
+              onClick: () => useWhoisStore.getState().request(nid, nickCtx.relayBot!),
+            });
           } else if (nid != null) {
             if (!nickCtx.isSelf) {
               items.push({
@@ -1372,11 +1749,36 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
               label: 'Copy Message',
               onClick: () => void copyTextToClipboard(msgCtx.text!),
             });
-            if (msgCtx.displayNick) {
-              const formatted =
-                msgCtx.msg?.type === 'action'
-                  ? `* ${msgCtx.displayNick} ${msgCtx.text}`
-                  : `<${msgCtx.displayNick}> ${msgCtx.text}`;
+            if (msgCtx.msg) {
+              const rawMsg = msgCtx.msg;
+              const formatted = messageLogLine(
+                {
+                  type: msgCtx.effectiveType || rawMsg.type,
+                  nick: msgCtx.displayNick ?? rawMsg.nick,
+                  text: msgCtx.text ?? String((rawMsg as any).text ?? rawMsg.body ?? ''),
+                  time: String((rawMsg as any).time || rawMsg.createdAt || ''),
+                  newNick: (rawMsg as any).newNick,
+                  kicked: (rawMsg as any).kicked,
+                  invited: (rawMsg as any).invited,
+                  modes: (rawMsg as any).modes,
+                  redaction: useRedactionsStore.getState().get(rawMsg as any),
+                  relaySource: msgCtx.relaySource ?? null,
+                  relayBot: msgCtx.relayBot,
+                  statusmsg: (rawMsg as any).statusmsg,
+                  private: Boolean((rawMsg as any).private),
+                  target: buffer.target,
+                  addressedText: (rawMsg as any).addressedText,
+                },
+                {
+                  time: (iso) => (iso ? formatTimestamp(iso, timeFmt || 'HH:mm:ss') : ''),
+                  prefix: (lm) => eventMark(lm.type),
+                  nickPrefix: () => '',
+                  hostSuffix: () => '',
+                  accountSuffix: () => '',
+                  newMask: () => '',
+                  modeWords,
+                },
+              );
               items.push({
                 label: 'Copy Line',
                 onClick: () => void copyTextToClipboard(formatted),
@@ -1393,7 +1795,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                   useRepliesStore.getState().start(bufKeyStr, {
                     messageId: Number(msgCtx.msg!.id),
                     nick: msgCtx.displayNick || '',
-                    type: msgCtx.msg!.type,
+                    type: msgCtx.effectiveType || msgCtx.msg!.type,
                     text: replyExcerpt(msgCtx.text || ''),
                     self: Boolean(msgCtx.displaySelf),
                   }),
@@ -1416,15 +1818,6 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                 onClick: () => onOpenReactionPicker(msgCtx.msg!),
               });
             }
-            if (msgCtx.hasThread && buffer.id != null && (msgCtx.msg as any).msgid) {
-              items.push({
-                label: 'Open Thread',
-                onClick: () => {
-                  useThreadsStore.getState().setWantComposer(true);
-                  useThreadsStore.getState().open(buffer.id!, (msgCtx.msg as any).msgid);
-                },
-              });
-            }
             if (msgCtx.msg.id != null) {
               items.push({
                 label: msgCtx.isBookmarked ? 'Remove Bookmark' : 'Bookmark Message',
@@ -1436,11 +1829,12 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                 label: 'Delete Message',
                 danger: true,
                 onClick: () =>
-                  socketSend({
-                    type: 'redact',
+                  useRedactionsStore.getState().openPrompt({
+                    id: Number(msgCtx.msg!.id),
                     networkId: nid,
                     target: (msgCtx.msg as any).sentTo?.target || buffer.target,
-                    messageId: Number(msgCtx.msg!.id),
+                    nick: msgCtx.displayNick || msgCtx.msg!.nick || '',
+                    text: String((msgCtx.msg as any).text ?? msgCtx.msg!.body ?? ''),
                   }),
               });
             }

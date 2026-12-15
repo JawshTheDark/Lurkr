@@ -1167,9 +1167,11 @@ export function parseThemeImport(rawText: string): ParsedThemeImport {
   }
 
   const candidateValues =
-    obj.values && typeof obj.values === 'object' && !Array.isArray(obj.values)
-      ? (obj.values as Record<string, unknown>)
-      : obj;
+    obj.settings && typeof obj.settings === 'object' && !Array.isArray(obj.settings)
+      ? (obj.settings as Record<string, unknown>)
+      : obj.values && typeof obj.values === 'object' && !Array.isArray(obj.values)
+        ? (obj.values as Record<string, unknown>)
+        : obj;
 
   const cleanValues: Record<string, SettingValue> = {};
   for (const [k, v] of Object.entries(candidateValues)) {

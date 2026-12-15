@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useEffect, useState } from 'react';
-import { IRC_COLOR, MIRC_COLOR_NAMES, formatMircColorCode } from '../utils/mircFormat';
+import { IRC_COLOR, IRC_MONO, MIRC_COLOR_NAMES, formatMircColorCode } from '../utils/mircFormat';
 import { getMircPalette } from '../lib/nickTheme';
 import { useSettingsStore } from '../stores/settings';
 import { useThemesStore } from '../stores/themes';
@@ -74,7 +74,7 @@ export const MircFormatPopover: React.FC<MircFormatPopoverProps> = ({
     <div
       role="dialog"
       aria-label="mIRC text formatting and color picker"
-      className="rounded-xl border border-[var(--border)] bg-[var(--bg-secondary)] shadow-2xl p-3 w-72 text-xs space-y-2.5"
+      className="mirc-picker rounded-xl border border-[var(--border)] bg-[var(--popup-bg)] shadow-2xl p-3 w-72 text-xs space-y-2.5"
     >
       <div className="flex items-center justify-between gap-2">
         <span className="font-semibold text-[var(--text-primary)]">mIRC Formatting &amp; Color</span>
@@ -110,15 +110,26 @@ export const MircFormatPopover: React.FC<MircFormatPopoverProps> = ({
         <button
           type="button"
           onClick={() => onApplyStyle('\x1e')}
-          title="Strikethrough (Ctrl/Cmd+Shift+S)"
+          title="Strikethrough (Ctrl/Cmd+Shift+X / Ctrl/Cmd+Shift+S)"
+          aria-label="Strikethrough"
           className="rounded border border-[var(--border)] bg-[var(--bg-primary)] px-2 py-1 line-through hover:bg-[var(--bg-hover)]"
         >
           S
         </button>
         <button
           type="button"
+          onClick={() => onApplyStyle(IRC_MONO)}
+          title="Monospace (Ctrl/Cmd+E)"
+          aria-label="Monospace"
+          className="rounded border border-[var(--border)] bg-[var(--bg-primary)] px-2 py-1 font-mono hover:bg-[var(--bg-hover)]"
+        >
+          M
+        </button>
+        <button
+          type="button"
           onClick={() => onApplyStyle('\x16')}
           title="Reverse FG/BG (Ctrl/Cmd+Shift+R)"
+          aria-label="Reverse (swap text and background colors)"
           className="rounded border border-[var(--border)] bg-[var(--bg-primary)] px-2 py-1 hover:bg-[var(--bg-hover)]"
         >
           Rev

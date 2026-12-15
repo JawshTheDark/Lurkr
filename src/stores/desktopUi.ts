@@ -33,7 +33,7 @@ interface DesktopUiState {
   pasteImageNonce: number;
   pendingChatAction: { action: string; arg?: string; nonce: number } | null;
   pendingComposeInsert: { text: string; nonce: number } | null;
-  pendingE2eImport: { networkId: number; nonce: number } | null;
+  pendingThemeImport: { networkId: number | null; target: string; nonce: number } | null;
   pendingMessageJump: {
     networkId: number | null;
     target: string;
@@ -58,8 +58,8 @@ interface DesktopUiState {
   consumeChatAction: (nonce: number) => void;
   insertIntoComposer: (text: string) => void;
   consumeComposeInsert: (nonce: number) => void;
-  requestE2eImport: (networkId: number) => void;
-  consumeE2eImport: (nonce: number) => void;
+  requestThemeImport: (networkId: number | null, target: string) => void;
+  consumeThemeImport: (nonce: number) => void;
   requestMessageJump: (jump: {
     networkId: number | null;
     target: string;
@@ -81,7 +81,7 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   pasteImageNonce: 0,
   pendingChatAction: null,
   pendingComposeInsert: null,
-  pendingE2eImport: null,
+  pendingThemeImport: null,
   pendingMessageJump: null,
 
   openAbout: (tab = 'program') => set({ aboutOpen: true, aboutTab: tab }),
@@ -105,9 +105,10 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   insertIntoComposer: (text) => set({ pendingComposeInsert: { text, nonce: nextNonce++ } }),
   consumeComposeInsert: (nonce) =>
     set((s) => (s.pendingComposeInsert?.nonce === nonce ? { pendingComposeInsert: null } : s)),
-  requestE2eImport: (networkId) => set({ pendingE2eImport: { networkId, nonce: nextNonce++ } }),
-  consumeE2eImport: (nonce) =>
-    set((s) => (s.pendingE2eImport?.nonce === nonce ? { pendingE2eImport: null } : s)),
+  requestThemeImport: (networkId, target) =>
+    set({ pendingThemeImport: { networkId, target, nonce: nextNonce++ } }),
+  consumeThemeImport: (nonce) =>
+    set((s) => (s.pendingThemeImport?.nonce === nonce ? { pendingThemeImport: null } : s)),
   requestMessageJump: (jump) => {
     const nonce = nextNonce++;
     set({ pendingMessageJump: { ...jump, nonce } });

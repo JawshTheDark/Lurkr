@@ -72,10 +72,19 @@ export function parseServerTimestamp(iso: string): number {
 // so a single module-level instance is safe.
 const RTF = new Intl.RelativeTimeFormat(undefined, { numeric: 'always', style: 'narrow' });
 const DTF_DAY = new Intl.DateTimeFormat(undefined, { dateStyle: 'full' });
-const DTF_DATETIME = new Intl.DateTimeFormat(undefined, {
-  dateStyle: 'medium',
-  timeStyle: 'short',
-});
+const DTF_DATETIME = new Map<boolean | undefined, Intl.DateTimeFormat>();
+function dateTimeFormatter(hour12: boolean | undefined): Intl.DateTimeFormat {
+  let fmt = DTF_DATETIME.get(hour12);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(undefined, {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+      ...(hour12 === undefined ? {} : { hourCycle: hour12 ? 'h12' : 'h23' }),
+    });
+    DTF_DATETIME.set(hour12, fmt);
+  }
+  return fmt;
+}
 
 // Render a server timestamp as a locale-aware relative phrase (e.g. "5m ago"
 // in en-US, "vor 5 Min." in de). Returns the raw string back if it doesn't
@@ -118,11 +127,35 @@ export function formatDayLabel(iso: string): string {
 // Locale-aware date+time for fixed displays like "Updated …" lines. Accepts
 // both ISO-with-timezone and the SQLite-style "YYYY-MM-DD HH:MM:SS" UTC
 // strings the server emits, via parseServerTimestamp.
-export function formatDateTime(iso: string): string {
+export function formatDateTime(iso: string, hour12?: boolean): string {
   if (!iso) return '';
   const t = parseServerTimestamp(iso);
   if (!Number.isFinite(t)) return '';
-  return DTF_DATETIME.format(t);
+  return dateTimeFormatter(hour12).format(t);
+}
+
+const DTF_TIME = new Map<boolean | undefined, Intl.DateTimeFormat>();
+export function formatTimeOfDay(iso: string, hour12?: boolean): string {
+  if (!iso) return '';
+  const t = parseServerTimestamp(iso);
+  if (!Number.isFinite(t)) return '';
+  let fmt = DTF_TIME.get(hour12);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat(undefined, {
+      timeStyle: 'short',
+      ...(hour12 === undefined ? {} : { hourCycle: hour12 ? 'h12' : 'h23' }),
+    });
+    DTF_TIME.set(hour12, fmt);
+  }
+  return fmt.format(t);
+}
+
+const DTF_DATE = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+export function formatLocaleDate(iso: string): string {
+  if (!iso) return '';
+  const t = parseServerTimestamp(iso);
+  if (!Number.isFinite(t)) return '';
+  return DTF_DATE.format(t);
 }
 
 // Format an interval between two ISO timestamps for the back-from-away

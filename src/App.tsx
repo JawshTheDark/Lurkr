@@ -27,6 +27,10 @@ import { AboutModal } from './components/AboutModal';
 import { IrcCommandsModal } from './components/IrcCommandsModal';
 import { IrcCommandPromptModal } from './components/IrcCommandPromptModal';
 import { KeyboardHelpModal } from './components/KeyboardHelpModal';
+import { ConnectionBanner } from './components/ConnectionBanner';
+import { DeleteMessageModal } from './components/DeleteMessageModal';
+import { MergeBuffersModal } from './components/MergeBuffersModal';
+import { CategoryNameModal } from './components/CategoryNameModal';
 import { FallbackCopyMenu } from './components/FallbackCopyMenu';
 import { useDesktopUiStore } from './stores/desktopUi';
 import { useDesktopMenuBridge } from './hooks/useDesktopMenuBridge';
@@ -168,6 +172,10 @@ const AppRoutes: React.FC = () => {
       <IrcCommandsModal />
       <IrcCommandPromptModal />
       <KeyboardHelpModal open={shortcutsOpen} onClose={closeShortcuts} />
+      <DeleteMessageModal />
+      <MergeBuffersModal />
+      <CategoryNameModal />
+      <ConnectionBanner blockedOnly />
     </>
   );
 };

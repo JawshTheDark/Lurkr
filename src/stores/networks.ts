@@ -3,6 +3,7 @@
 
 import { create } from 'zustand';
 import { api } from '../api';
+import { socketSend } from '../services/socketBus';
 import { useAuthStore } from './auth';
 import { useNickMetadataStore } from './nickMetadata';
 import { useRecentBuffersStore } from './recentBuffers';
@@ -10,6 +11,7 @@ import { isVirtualKey } from '../lib/virtualBuffers';
 import { dccChatPeer, isDccChatTarget } from '../shared/channels';
 import type { MultilineLimits } from '../utils/messageSplit';
 import { DEFAULT_PREFIX, type ModeSpec, type PrefixMode } from '../shared/channelModes';
+import { type Casemapping } from '../shared/casemapping';
 import { effectiveMetadata } from '../shared/nickMetadata';
 import {
   createEmptyServerProfile,
@@ -129,6 +131,7 @@ export interface NetworkState {
   canReply?: boolean;
   canRedact?: boolean;
   userhostBytes?: number;
+  casemapping?: Casemapping | null;
 }
 
 export interface ActiveBuffer {
@@ -169,8 +172,11 @@ interface NetworksStoreState {
   states: Record<number | string, NetworkState>;
   profiles: Record<number | string, NetworkServerProfile>;
   activeKey: string | null;
+  leftKey: string | null;
+  heldCollapsed: Record<number, boolean>;
   loaded: boolean;
   networkById: (id: number) => Network | null;
+  isFolded: (id: number) => boolean;
   profileFor: (networkId: number | null | undefined) => NetworkServerProfile;
   prefixFor: (networkId: number | null | undefined) => readonly PrefixMode[];
   isOwnNick: (networkId: number | null | undefined, nick: string | null | undefined) => boolean;
@@ -196,6 +202,11 @@ interface NetworksStoreState {
   removeCertificate: (id: number) => Promise<void>;
   remove: (id: number) => Promise<void>;
   connect: (id: number) => Promise<void>;
+  setCollapsed: (id: number, collapsed: boolean) => void;
+  applyCollapsed: (id: number, collapsed: boolean) => void;
+  setHideMuted: (id: number, hideMuted: boolean) => void;
+  applyHideMuted: (id: number, hideMuted: boolean) => void;
+  applyCasemapping: (networkId: number | string, casemapping: Casemapping | null) => void;
   disconnect: (id: number, reason?: string) => Promise<void>;
   reconnect: (id: number) => Promise<void>;
   dropBuffer: (networkId: number | string | null, target: string) => void;
@@ -246,9 +257,13 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
   states: {},
   profiles: {},
   activeKey: null,
+  leftKey: null,
+  heldCollapsed: {},
   loaded: false,
 
   networkById: (id) => get().networks.find((n) => n.id === id) || null,
+  isFolded: (id) =>
+    get().heldCollapsed[id] ?? !!get().networks.find((n) => n.id === id)?.collapsed,
   profileFor: (networkId) =>
     (networkId != null ? get().profiles[networkId] : null) ?? createEmptyServerProfile(),
   prefixFor: (networkId) =>
@@ -355,6 +370,44 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
     if (useAuthStore.getState().isPaused()) return;
     await api(`/api/networks/${id}/connect`, { method: 'POST' });
   },
+  setCollapsed: (id, collapsed) => {
+    if (socketSend({ type: 'set-network-collapsed', networkId: id, collapsed })) {
+      set((s) => {
+        const nextHeld = { ...s.heldCollapsed };
+        delete nextHeld[id];
+        return { heldCollapsed: nextHeld };
+      });
+      get().applyCollapsed(id, collapsed);
+    } else {
+      set((s) => ({ heldCollapsed: { ...s.heldCollapsed, [id]: collapsed } }));
+    }
+  },
+  applyCollapsed: (id, collapsed) => {
+    set((s) => ({
+      networks: s.networks.map((n) => (n.id === Number(id) ? { ...n, collapsed } : n)),
+    }));
+  },
+  setHideMuted: (id, hideMuted) => {
+    if (!socketSend({ type: 'set-network-hide-muted', networkId: id, hideMuted })) return;
+    get().applyHideMuted(id, hideMuted);
+  },
+  applyHideMuted: (id, hideMuted) => {
+    set((s) => ({
+      networks: s.networks.map((n) => (n.id === Number(id) ? { ...n, hide_muted: hideMuted } : n)),
+    }));
+  },
+  applyCasemapping: (networkId, casemapping) => {
+    set((s) => {
+      const existing = s.states[networkId];
+      if (!existing) return s;
+      return {
+        states: {
+          ...s.states,
+          [networkId]: { ...existing, casemapping },
+        },
+      };
+    });
+  },
   disconnect: async (id, reason) => {
     if (useAuthStore.getState().isPaused()) return;
     await api(`/api/networks/${id}/disconnect`, {
@@ -378,12 +431,12 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
   },
   setActive: (networkId, target) => {
     const key = networkId == null ? target : `${networkId}::${target}`;
-    set({ activeKey: key });
+    set({ activeKey: key, leftKey: null });
     useRecentBuffersStore.getState().record(key);
   },
-  clearActive: () => set({ activeKey: null }),
+  clearActive: () => set((s) => ({ leftKey: s.activeKey, activeKey: null })),
   activateVirtual: (key) => {
-    set({ activeKey: key });
+    set({ activeKey: key, leftKey: null });
     useRecentBuffersStore.getState().record(key);
   },
 
@@ -406,6 +459,19 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
       }
     }
     set({ states: map, profiles: profileMap });
+    for (const snap of networks) {
+      if (snap?.networkId == null) continue;
+      if (typeof (snap as any).collapsed === 'boolean') {
+        get().applyCollapsed(snap.networkId, (snap as any).collapsed);
+      }
+      if (typeof (snap as any).hideMuted === 'boolean') {
+        get().applyHideMuted(snap.networkId, (snap as any).hideMuted);
+      }
+    }
+    const held = { ...get().heldCollapsed };
+    for (const [id, collapsed] of Object.entries(held)) {
+      get().setCollapsed(Number(id), collapsed);
+    }
   },
 
   applyState: (event) =>
@@ -661,5 +727,6 @@ export const useNetworksStore = create<NetworksStoreState>((set, get) => ({
     set((s) => ({ profiles: { ...s.profiles, [networkId]: profile } }));
   },
 
-  reset: () => set({ networks: [], states: {}, profiles: {}, activeKey: null, loaded: false }),
+  reset: () =>
+    set({ networks: [], states: {}, profiles: {}, activeKey: null, leftKey: null, heldCollapsed: {}, loaded: false }),
 }));

@@ -8,28 +8,12 @@ import { isThemeSafeMode, useCustomThemeStore, type CustomThemeConfig } from '..
 import { useViewport } from './useViewport';
 import { usePrefersDark } from '../utils/prefersDark';
 import { contrastRatio, parseComputedRgb, parseHex } from '../lib/color';
-import { bumpThemeEpoch } from '../lib/cssColor';
+import { bumpThemeEpoch, resolveCssColor } from '../lib/cssColor';
+import { fontStack, monospaceRunStack } from '../shared/fontStack';
+import { COLOR_VARS as SHARED_COLOR_VARS } from '../shared/themeColorVars';
 
 export const COLOR_VARS: Record<string, string> = {
-  'look.color.bg': '--bg',
-  'look.color.bg_soft': '--bg-soft',
-  'look.color.fg': '--fg',
-  'look.color.fg_muted': '--fg-muted',
-  'look.color.accent': '--accent',
-  'look.color.link': '--link',
-  'look.color.good': '--good',
-  'look.color.warn': '--warn',
-  'look.color.bad': '--bad',
-  'look.color.border': '--border',
-  'look.color.message.alt_bg': '--alt-bg',
-  'look.color.message.alt_fg': '--alt-fg',
-  'look.color.buffer.unread': '--buffer-unread',
-  'look.color.buffer.highlight': '--buffer-highlight',
-  'look.color.member.owner': '--member-owner',
-  'look.color.member.admin': '--member-admin',
-  'look.color.member.op': '--member-op',
-  'look.color.member.halfop': '--member-halfop',
-  'look.color.member.voice': '--member-voice',
+  ...SHARED_COLOR_VARS,
   'look.nick.self_color': '--nick-self',
 };
 
@@ -48,7 +32,9 @@ function colorSchemeFor(bg: string): 'light' | 'dark' {
 
 function computedColorScheme(fallbackBg: string): 'light' | 'dark' {
   const resolved = document.body ? getComputedStyle(document.body).backgroundColor : '';
-  const rgb = parseComputedRgb(resolved || '');
+  const rgb =
+    parseComputedRgb(resolved || '') ??
+    (typeof document !== 'undefined' && document.body ? resolveCssColor(resolved || '', document.body) : null);
   if (rgb) return schemeFromLuma(rgb.r, rgb.g, rgb.b);
   return colorSchemeFor(fallbackBg);
 }
@@ -174,8 +160,15 @@ export function useTheme(): void {
     const customEnabled = customConfig.enabled && !isThemeSafeMode();
 
     for (const [key, cssVar] of Object.entries(COLOR_VARS)) {
-      root.style.setProperty(cssVar, String(settings.effective(key)));
+      const val = String(settings.effective(key) ?? '');
+      if (val === '') root.style.removeProperty(cssVar);
+      else root.style.setProperty(cssVar, val);
     }
+    root.classList.toggle(
+      'custom-selection',
+      !!String(settings.effective('look.color.selection_bg') ?? '').trim() ||
+        !!String(settings.effective('look.color.selection_fg') ?? '').trim(),
+    );
     const accentRaw = String(settings.effective('look.color.accent'));
     const accentResolved =
       parseHex(accentRaw) || parseComputedRgb(accentRaw)
@@ -193,7 +186,14 @@ export function useTheme(): void {
       );
     }
 
-    root.style.setProperty('--mono', String(settings.effective('look.font.family')));
+    root.style.setProperty(
+      '--mono',
+      fontStack(settings.effective('look.font.family'), settings.effective('look.font.base')),
+    );
+    root.style.setProperty(
+      '--monospace-run',
+      monospaceRunStack(settings.effective('look.font.base')),
+    );
     const fontSizeKey = isMobile ? 'look.font.size.mobile' : 'look.font.size';
     const basePx = Number(settings.effective(fontSizeKey)) || 14;
     const scaledPx = customEnabled
@@ -231,7 +231,9 @@ export function useTheme(): void {
       root.style.removeProperty('--radius-reaction');
     }
 
-    root.style.colorScheme = computedColorScheme(String(settings.effective('look.color.bg')));
+    const scheme = computedColorScheme(String(settings.effective('look.color.bg')));
+    root.style.colorScheme = scheme;
+    root.dataset.scheme = scheme;
 
     upsertStyleTag(SURFACE_STYLE_ID, customEnabled ? buildSurfaceRules(customConfig) : '');
     upsertStyleTag(CUSTOM_CSS_STYLE_ID, customEnabled ? customConfig.customCss : '');

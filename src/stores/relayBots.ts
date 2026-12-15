@@ -3,7 +3,8 @@
 
 import { create } from 'zustand';
 import { socketSend } from '../services/socketBus';
-import { parseRelayChain, type RelayParse } from '../shared/parseRelay';
+import { parseRelayChain, relayedByOf, type RelayParse } from '../shared/parseRelay';
+import { foldName } from '../utils/foldName';
 
 export type RelayFormat = string;
 
@@ -14,6 +15,7 @@ function key(networkId: number | string, nick: string): string {
 export interface RelayBotEntry {
   nick: string;
   pattern: string;
+  source: string;
 }
 
 export interface RelayBotLine {
@@ -22,10 +24,16 @@ export interface RelayBotLine {
   self?: boolean;
   text?: string | null;
   body?: string | null;
+  redaction?: { text?: string } | null;
+  relay?: unknown;
 }
 
 interface RelayBotsState {
   byKey: Record<string, RelayBotEntry>;
+  markOf: (
+    networkId: number | string | null | undefined,
+    nick: string | null | undefined,
+  ) => RelayBotEntry | undefined;
   isRelay: (networkId: number | string | null | undefined, nick: string | null | undefined) => boolean;
   entryFor: (
     networkId: number | string | null | undefined,
@@ -39,42 +47,73 @@ interface RelayBotsState {
     nickOrBots: string | RelayBotEntry[],
     marked?: boolean,
     pattern?: string,
+    source?: string,
   ) => void;
-  setRelay: (networkId: number | string, nick: string, marked: boolean, pattern?: string) => void;
+  setRelay: (
+    networkId: number | string,
+    nick: string,
+    marked: boolean,
+    pattern?: string,
+    source?: string,
+  ) => boolean;
   reset: () => void;
+}
+
+function findFolded(
+  byKey: Record<string, RelayBotEntry>,
+  networkId: number | string,
+  nick: string,
+): RelayBotEntry | undefined {
+  const exact = byKey[key(networkId, nick)];
+  if (exact) return exact;
+  const targetFolded = foldName(networkId, nick);
+  const prefix = `${networkId}::`;
+  for (const [k, entry] of Object.entries(byKey)) {
+    if (!k.startsWith(prefix)) continue;
+    if (foldName(networkId, entry.nick) === targetFolded) return entry;
+  }
+  return undefined;
 }
 
 export const useRelayBotsStore = create<RelayBotsState>((set, get) => ({
   byKey: {},
 
-  isRelay: (networkId, nick) => {
-    if (networkId == null || !nick) return false;
-    return !!get().byKey[key(networkId, nick)];
+  markOf: (networkId, nick) => {
+    if (networkId == null || !nick) return undefined;
+    return findFolded(get().byKey, networkId, nick);
   },
 
-  entryFor: (networkId, nick) => {
-    if (networkId == null || !nick) return null;
-    return get().byKey[key(networkId, nick)] || null;
-  },
+  isRelay: (networkId, nick) => !!get().markOf(networkId, nick),
+
+  entryFor: (networkId, nick) => get().markOf(networkId, nick) ?? null,
 
   unwrap: (networkId, line) => {
-    if (networkId == null || line.type !== 'message' || line.self || !line.nick) return null;
+    if (networkId == null || line.self || !line.nick) return null;
+    if (line.type !== 'message' && line.type !== 'action') return null;
+    const rawText = line.text || line.body || line.redaction?.text || '';
+    const relayed = relayedByOf(line.relay);
+    if (relayed) {
+      return {
+        source: relayed.source || null,
+        nick: relayed.nick,
+        text: rawText,
+        bot: relayed.bot,
+        ...(line.type === 'action' ? { action: true } : {}),
+      };
+    }
     const byKey = get().byKey;
-    const mark = (n: string) => byKey[key(networkId, n)];
+    const mark = (n: string) => findFolded(byKey, networkId, n);
     const outer = mark(line.nick);
     if (!outer) return null;
-    const rawText = line.text ?? line.body ?? '';
-    return parseRelayChain(rawText, outer.pattern || '', (inner) => {
-      const m = mark(inner);
-      return m ? m.pattern || '' : null;
-    });
+    const parsed = parseRelayChain(rawText, outer, mark);
+    return parsed && line.type === 'action' ? { ...parsed, action: true } : parsed;
   },
 
   listForNetwork: (networkId) => {
     const prefix = `${networkId}::`;
     const out: RelayBotEntry[] = [];
     for (const [k, entry] of Object.entries(get().byKey)) {
-      if (k.startsWith(prefix)) out.push({ nick: entry.nick, pattern: entry.pattern });
+      if (k.startsWith(prefix)) out.push({ ...entry });
     }
     return out;
   },
@@ -88,13 +127,14 @@ export const useRelayBotsStore = create<RelayBotsState>((set, get) => ({
         next[key(n.networkId, entry.nick)] = {
           nick: entry.nick,
           pattern: entry.pattern || entry.format || '',
+          source: entry.source || '',
         };
       }
     }
     set({ byKey: next });
   },
 
-  applyUpdate: (networkId, nickOrBots, marked, pattern = '') => {
+  applyUpdate: (networkId, nickOrBots, marked, pattern = '', source = '') => {
     if (networkId == null) return;
     if (Array.isArray(nickOrBots)) {
       set((s) => {
@@ -105,7 +145,11 @@ export const useRelayBotsStore = create<RelayBotsState>((set, get) => ({
         }
         for (const entry of nickOrBots) {
           if (!entry?.nick) continue;
-          next[key(networkId, entry.nick)] = { nick: entry.nick, pattern: entry.pattern || '' };
+          next[key(networkId, entry.nick)] = {
+            nick: entry.nick,
+            pattern: entry.pattern || '',
+            source: entry.source || '',
+          };
         }
         return { byKey: next };
       });
@@ -117,7 +161,7 @@ export const useRelayBotsStore = create<RelayBotsState>((set, get) => ({
     set((s) => {
       const next = { ...s.byKey };
       if (marked) {
-        next[k] = { nick, pattern: pattern || '' };
+        next[k] = { nick, pattern: pattern || '', source: source || '' };
       } else {
         delete next[k];
       }
@@ -125,9 +169,17 @@ export const useRelayBotsStore = create<RelayBotsState>((set, get) => ({
     });
   },
 
-  setRelay: (networkId, nick, marked, pattern = '') => {
-    if (!networkId || !nick) return;
-    socketSend({ type: 'set-relay-bot', networkId: Number(networkId), nick, marked, pattern });
+  setRelay: (networkId, nick, marked, pattern = '', source) => {
+    if (!networkId || !nick) return false;
+    const canonical = get().markOf(networkId, nick)?.nick ?? nick;
+    return socketSend({
+      type: 'set-relay-bot',
+      networkId: Number(networkId),
+      nick: canonical,
+      marked,
+      pattern,
+      ...(source !== undefined ? { source } : {}),
+    });
   },
 
   reset: () => set({ byKey: {} }),

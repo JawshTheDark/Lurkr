@@ -22,6 +22,12 @@ import {
   Wand2,
 } from 'lucide-react';
 import { COLOR_VARS } from '../hooks/useTheme';
+import { fontStack, monospaceRunStack } from '../shared/fontStack';
+import {
+  THEME_FILE_MAX_BYTES,
+  droppedSettingsNote,
+  themeNameFromFileName,
+} from '../shared/themeFile';
 import { nickColor } from '../utils/nickColor';
 import { usePrefersDark } from '../utils/prefersDark';
 import { getDefault, THEMED_KEYS } from '../utils/settingsRegistry';
@@ -130,6 +136,46 @@ const COLOR_GROUPS: Array<{
       { key: 'look.color.member.voice', label: 'Voice (+)', contrastCheck: true },
     ],
   },
+  {
+    title: 'Panels, Chrome & Selection',
+    items: [
+      { key: 'look.color.header.bg', label: 'Header Background' },
+      { key: 'look.color.header.fg', label: 'Header Text' },
+      { key: 'look.color.composer.bg', label: 'Composer Background' },
+      { key: 'look.color.composer.fg', label: 'Composer Text' },
+      { key: 'look.color.buffer.bg', label: 'Sidebar Background' },
+      { key: 'look.color.buffer.selected_bg', label: 'Selected Buffer BG' },
+      { key: 'look.color.member.bg', label: 'Member List Background' },
+      { key: 'look.color.member.away', label: 'Away Nick Color' },
+      { key: 'look.color.popup_bg', label: 'Menu & Popover BG' },
+      { key: 'look.color.embed_bg', label: 'Embed Card BG' },
+      { key: 'look.color.scrollbar', label: 'Scrollbar Thumb' },
+      { key: 'look.color.selection_bg', label: 'Text Selection BG' },
+      { key: 'look.color.selection_fg', label: 'Text Selection FG' },
+    ],
+  },
+  {
+    title: 'Message & Event Highlights',
+    items: [
+      { key: 'look.color.message.self_fg', label: 'Own Message Text' },
+      { key: 'look.color.message.time', label: 'Timestamp Text' },
+      { key: 'look.color.message.highlight_bg', label: 'Highlight Row BG' },
+      { key: 'look.color.message.highlight_fg', label: 'Highlight Row Text' },
+      { key: 'look.color.message.unread_marker', label: 'Unread Divider' },
+      { key: 'look.color.message.date_marker', label: 'Date Divider' },
+      { key: 'look.color.event.join', label: 'Event: Join' },
+      { key: 'look.color.event.part', label: 'Event: Part / Quit' },
+      { key: 'look.color.event.kick', label: 'Event: Kick' },
+      { key: 'look.color.event.nick', label: 'Event: Nick Change' },
+      { key: 'look.color.event.mode', label: 'Event: Mode' },
+      { key: 'look.color.event.topic', label: 'Event: Topic' },
+      { key: 'look.color.event.action', label: 'Event: Action (/me)' },
+      { key: 'look.color.event.notice', label: 'Event: Notice' },
+      { key: 'look.color.event.error', label: 'Event: Error' },
+      { key: 'look.color.event.system', label: 'Event: System' },
+      { key: 'look.color.event.other', label: 'Event: Other' },
+    ],
+  },
 ];
 
 function previewStyleVars(
@@ -139,14 +185,15 @@ function previewStyleVars(
   const vars: Record<string, string> = {};
   for (const [settingKey, cssVar] of Object.entries(COLOR_VARS)) {
     const val = effectiveGet(settingKey);
-    if (val !== undefined) vars[cssVar] = String(val);
+    if (val !== undefined && String(val) !== '') vars[cssVar] = String(val);
   }
   const baseBorder = String(effectiveGet('look.color.border') ?? '#2c2a2e');
   const fg = String(effectiveGet('look.color.fg') ?? '#fcfcfa');
   if (custom.enabled && custom.borderBoostPct > 0) {
     vars['--border'] = `color-mix(in srgb, ${fg} ${custom.borderBoostPct}%, ${baseBorder})`;
   }
-  vars['--mono'] = String(effectiveGet('look.font.family') ?? 'monospace');
+  vars['--mono'] = fontStack(effectiveGet('look.font.family'), effectiveGet('look.font.base'));
+  vars['--monospace-run'] = monospaceRunStack(effectiveGet('look.font.base'));
   vars['fontFamily'] = 'var(--mono)';
   return vars as React.CSSProperties;
 }
@@ -390,6 +437,8 @@ export const ThemeStudio: React.FC = () => {
   const [pendingVals, setPendingVals] = useState<Record<string, SettingValue>>({});
   const commitTimersRef = useRef<Record<string, ReturnType<typeof setTimeout>>>({});
   const importFileRef = useRef<HTMLInputElement | null>(null);
+  const presetImportInputRef = useRef<HTMLInputElement | null>(null);
+  const [presetNotice, setPresetNotice] = useState<string | null>(null);
 
   // Import/export modal-less inline state
   const [importText, setImportText] = useState('');
@@ -456,7 +505,9 @@ export const ThemeStudio: React.FC = () => {
     setPendingVals((cur) => ({ ...cur, [key]: val }));
     const cssVar = COLOR_VARS[key];
     if (cssVar && typeof document !== 'undefined') {
-      document.documentElement.style.setProperty(cssVar, String(val));
+      const s = String(val ?? '');
+      if (s === '') document.documentElement.style.removeProperty(cssVar);
+      else document.documentElement.style.setProperty(cssVar, s);
     }
     if (commitTimersRef.current[key]) {
       clearTimeout(commitTimersRef.current[key]);
@@ -885,15 +936,32 @@ export const ThemeStudio: React.FC = () => {
                         Duplicate
                       </button>
                       {!t.builtin && (
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void useThemesStore.getState().remove(Number(t.id))}
-                          title={`Delete ${t.name}`}
-                          className="ml-auto rounded p-1 text-[var(--fg-muted)] hover:text-[var(--bad)]"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => {
+                              const { file, problem } = useThemesStore.getState().exportTheme(t);
+                              setPresetNotice(
+                                problem ? `Saved ${file}. It will not import as it is: ${problem}` : `Exported ${file}`,
+                              );
+                            }}
+                            title={`Save ${t.name} as a .lurker-theme.json file`}
+                            className="rounded px-2 py-1 text-[11px] hover:opacity-90"
+                            style={INSET_STYLE}
+                          >
+                            Export
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy}
+                            onClick={() => void useThemesStore.getState().remove(Number(t.id))}
+                            title={`Delete ${t.name}`}
+                            className="ml-auto rounded p-1 text-[var(--fg-muted)] hover:text-[var(--bad)]"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -901,7 +969,9 @@ export const ThemeStudio: React.FC = () => {
               })}
             </div>
 
-            <form onSubmit={saveNewTheme} className="flex flex-wrap gap-2 pt-1">
+            {presetNotice && <p className="text-xs text-[var(--fg-muted)] m-0">{presetNotice}</p>}
+
+            <form onSubmit={saveNewTheme} className="flex flex-wrap items-center gap-2 pt-1">
               <input
                 type="text"
                 maxLength={THEME_NAME_MAX}
@@ -919,6 +989,57 @@ export const ThemeStudio: React.FC = () => {
               >
                 Save Theme
               </button>
+              <input
+                ref={presetImportInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (!file) return;
+                  setBusy(true);
+                  setPresetNotice(null);
+                  void (async () => {
+                    try {
+                      if (file.size > THEME_FILE_MAX_BYTES) {
+                        throw new Error('That file is too large to be a theme');
+                      }
+                      const { theme, dropped } = await useThemesStore
+                        .getState()
+                        .importTheme(await file.text(), themeNameFromFileName(file.name));
+                      setPresetNotice(
+                        `Imported ${theme.name}. Apply it to use it.` +
+                          (dropped.length ? ` ${droppedSettingsNote(dropped.length)}` : ''),
+                      );
+                    } catch (err: unknown) {
+                      useToastsStore
+                        .getState()
+                        .push(err instanceof Error ? err.message : 'Failed to import theme', 'error');
+                    } finally {
+                      setBusy(false);
+                    }
+                  })();
+                }}
+              />
+              <button
+                type="button"
+                disabled={busy}
+                onClick={() => presetImportInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs hover:opacity-90"
+                style={INSET_STYLE}
+              >
+                <FileUp className="w-3.5 h-3.5" />
+                <span>Import Theme…</span>
+              </button>
+              <a
+                href="https://themes.lurker.chat"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-xs text-[var(--link)] hover:underline ml-auto"
+              >
+                Browse themes.lurker.chat
+              </a>
             </form>
           </div>
 
@@ -1128,7 +1249,22 @@ export const ThemeStudio: React.FC = () => {
             </h3>
 
             <div className="space-y-2">
-              <div className="text-xs font-medium">Font Family Presets</div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs font-medium">Custom Font Family (optional)</span>
+                <label className="inline-flex items-center gap-2 text-xs">
+                  <span className="text-[var(--fg-muted)]">Base Style:</span>
+                  <select
+                    value={String(readEffective('look.font.base') ?? 'monospace')}
+                    onChange={(e) => void commitSettingNow('look.font.base', e.target.value)}
+                    className="rounded-lg px-2 py-1 text-xs text-[var(--fg)]"
+                    style={INSET_STYLE}
+                  >
+                    <option value="monospace">Monospace</option>
+                    <option value="sans-serif">Sans-serif</option>
+                    <option value="serif">Serif</option>
+                  </select>
+                </label>
+              </div>
               <div className="flex flex-wrap gap-1.5">
                 {FONT_PRESETS.map((fp) => {
                   const cur = String(readEffective('look.font.family') ?? '');
@@ -1537,6 +1673,15 @@ export const ThemeStudio: React.FC = () => {
                 >
                   <Download className="w-3.5 h-3.5" />
                   <span>Download .json</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => useThemesStore.getState().exportTheme(null)}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs"
+                  style={INSET_STYLE}
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  <span>Export .lurker-theme.json</span>
                 </button>
               </div>
             </div>

@@ -413,7 +413,7 @@ export const MemberList: React.FC<MemberListProps> = ({ networkId, target }) => 
         minHeight: 0,
         height: '100%',
         borderLeft: '1px solid var(--border)',
-        background: 'var(--bg-soft)',
+        background: 'var(--member-bg, var(--bg-soft))',
         display: 'flex',
         flexDirection: 'column',
         overflow: 'hidden',
@@ -550,7 +550,6 @@ export const MemberList: React.FC<MemberListProps> = ({ networkId, target }) => 
                 borderRadius: '4px',
                 cursor: 'pointer',
                 fontSize: '0.88em',
-                opacity: m.away ? 0.55 : 1,
                 whiteSpace: 'nowrap',
                 overflow: 'hidden',
                 textOverflow: 'ellipsis',
@@ -563,18 +562,26 @@ export const MemberList: React.FC<MemberListProps> = ({ networkId, target }) => 
               }}
             >
               {prefix && (
-                <span style={{ color: 'var(--fg-muted)', fontWeight: 700, width: '1ch', flexShrink: 0 }}>
+                <span
+                  style={{
+                    color: m.away ? 'var(--member-away, var(--fg-muted))' : 'var(--fg-muted)',
+                    fontWeight: 700,
+                    width: '1ch',
+                    flexShrink: 0,
+                  }}
+                >
                   {prefix}
                 </span>
               )}
               <span
                 style={{
-                  color:
-                    resolveThemedNickColor(
-                      m.nick,
-                      Boolean(ownNick && m.nick.toLowerCase() === ownNick.toLowerCase()),
-                      { networkId },
-                    ) || undefined,
+                  color: m.away
+                    ? 'var(--member-away, var(--fg-muted))'
+                    : resolveThemedNickColor(
+                        m.nick,
+                        Boolean(ownNick && m.nick.toLowerCase() === ownNick.toLowerCase()),
+                        { networkId },
+                      ) || undefined,
                   overflow: 'hidden',
                   textOverflow: 'ellipsis',
                   whiteSpace: 'nowrap',

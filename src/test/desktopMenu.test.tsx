@@ -47,7 +47,7 @@ describe('Desktop application menu, About & IRC Commands GUI', () => {
     useConfigStore.setState({
       checked: true,
       edition: 'standalone',
-      features: { linkPreviews: true, bouncer: true, dcc: true },
+      features: { linkPreviews: true, bouncer: true, dcc: true, markup: false },
     });
     useNetworksStore.setState({
       networks: [

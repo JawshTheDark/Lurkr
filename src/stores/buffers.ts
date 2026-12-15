@@ -102,6 +102,12 @@ export interface BufferMessage {
   body?: string;
   createdAt?: string;
   sentTo?: { target: string; text: string };
+  tags?: Record<string, string>;
+  private?: boolean;
+  relay?: { bot: string; nick: string; source: string };
+  fish?: boolean;
+  fishPlain?: boolean;
+  fishFailed?: boolean;
   [key: string]: unknown;
 }
 
@@ -303,6 +309,7 @@ interface BuffersStoreState {
   findByTarget: (networkId: number | string | null, target: string) => Buffer | null;
   forNetwork: (networkId: number) => Buffer[];
   active: () => Buffer | null;
+  channelHighlights: () => number;
   ensure: (networkId: number | string | null, target: string, bufferId?: number | null) => Buffer;
   pushMessage: (event: BufferMessage) => boolean;
   pushLive: (event: BufferMessage) => 'shown' | 'replay' | 'detached' | 'none';
@@ -435,6 +442,12 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
     return activeKey ? get().buffers[activeKey] || null : null;
   },
 
+  channelHighlights: () =>
+    Object.values(get().buffers).reduce(
+      (sum, b) => sum + (isChannelTarget(b.target) ? b.highlighted || 0 : 0),
+      0,
+    ),
+
   ensure: (networkId, target, bufferId) => {
     const state = get();
     const { key, buf, isNew } = getOrCreateBuffer(state.buffers, networkId, target, bufferId);
@@ -487,7 +500,8 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
 
     if (event.id != null) {
       const isActive = useNetworksStore.getState().activeKey === bufferKey(buf.networkId, buf.target);
-      if (isActive) {
+      const awaitingBacklog = buf.unseeded || (prevMaxId === 0 && buf.hasMoreOlder);
+      if (isActive && !awaitingBacklog) {
         if (buf.dividerAfterId != null) {
           const listSays = buf.unseeded
             ? null
@@ -744,6 +758,7 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
             loadingHistory: false,
             pendingHistoryToken: null,
             pendingRefetch: b.unseeded || b.detached,
+            unseeded: b.detached ? true : b.unseeded,
           };
           changed = true;
         }
@@ -809,6 +824,23 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
         ? payload
         : null);
     if (readState) get().applyReadState(networkId, target, readState);
+    const stillIn = useNetworksStore.getState().activeKey === bufferKey(buf.networkId, buf.target);
+    const updatedBuf = get().buffers[key];
+    const lastId = updatedBuf?.messages[updatedBuf.messages.length - 1]?.id ?? 0;
+    if (stillIn && updatedBuf && lastId > updatedBuf.lastReadId) {
+      updatedBuf.lastReadId = lastId;
+      updatedBuf.unread = 0;
+      updatedBuf.highlighted = 0;
+      updatedBuf.highlightsCapped = false;
+      set((s) => ({ buffers: { ...s.buffers, [key]: { ...updatedBuf } } }));
+      socketSend({
+        type: 'mark-read',
+        bufferId: updatedBuf.id,
+        networkId: updatedBuf.networkId,
+        target: updatedBuf.target,
+        messageId: lastId,
+      });
+    }
   },
 
   clearDetached: () => {
