@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest] # macos-latest temporarily disabled (runner queue timeouts)
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,17 +75,18 @@ jobs:
               release/*-win-x64-setup.exe
               release/*-win-x64-portable.exe
               release/*-win-x64.zip
-          - label: macOS Universal (x64 + arm64)
-            os: macos-latest
-            artifact: lurkr-macos-universal
-            cmd: npm run package:mac
-            verify: |
-              test -d release/mac-universal/Lurkr.app
-              test -f release/mac-universal/Lurkr.app/Contents/MacOS/Lurkr
-              ls release/*-mac-universal.dmg release/*-mac-universal.zip
-            paths: |
-              release/*-mac-universal.dmg
-              release/*-mac-universal.zip
+          # Temporarily disabled while GitHub Actions macOS runners hit queue capacity timeouts
+          # - label: macOS Universal (x64 + arm64)
+          #   os: macos-latest
+          #   artifact: lurkr-macos-universal
+          #   cmd: npm run package:mac
+          #   verify: |
+          #     test -d release/mac-universal/Lurkr.app
+          #     test -f release/mac-universal/Lurkr.app/Contents/MacOS/Lurkr
+          #     ls release/*-mac-universal.dmg release/*-mac-universal.zip
+          #   paths: |
+          #     release/*-mac-universal.dmg
+          #     release/*-mac-universal.zip
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
