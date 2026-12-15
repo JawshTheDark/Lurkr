@@ -223,10 +223,14 @@ export const ChatView: React.FC = () => {
             'system console'.includes(q) || 'lurker'.includes(q) || 'lurkr'.includes(q)
           );
         }
+        if (b.target.startsWith(':server:')) {
+          const netName = networks.find((n) => n.id === b.networkId)?.name || '';
+          return netName.toLowerCase().includes(q) || 'server'.includes(q);
+        }
         return false;
       })
       .slice(0, 30);
-  }, [buffers, switcherQuery]);
+  }, [buffers, networks, switcherQuery]);
 
   const isChannel = activeBuffer ? isChannelTarget(activeBuffer.target) : false;
   const showMembersDesktop = !isMobile && isChannel && !nicklistCollapsed;
@@ -367,7 +371,9 @@ export const ChatView: React.FC = () => {
                         : 'font-semibold text-sm truncate'
                     }
                   >
-                    {activeBuffer.target}
+                    {activeBuffer.target.startsWith(':server:')
+                      ? activeBuffer.network?.name || 'Server'
+                      : activeBuffer.target}
                   </span>
                   {isFishEncrypted && (
                     <span
@@ -645,26 +651,28 @@ export const ChatView: React.FC = () => {
             className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />
           <div className="max-h-72 overflow-y-auto space-y-1">
-            {switcherItems.map((b) => (
-              <button
-                key={`${b.networkId}::${b.target}`}
-                type="button"
-                onClick={() => {
-                  useBuffersStore.getState().activate(b.networkId, b.target);
-                  setSwitcherOpen(false);
-                }}
-                className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
-              >
-                <span className="font-medium text-[var(--text-primary)]">
-                  {b.networkId == null ? 'System Console' : b.target}
-                </span>
-                <span className="text-[var(--text-muted)]">
-                  {b.networkId == null
-                    ? 'Lurkr'
-                    : networks.find((n) => n.id === b.networkId)?.name}
-                </span>
-              </button>
-            ))}
+            {switcherItems.map((b) => {
+              const netName = networks.find((n) => n.id === b.networkId)?.name;
+              const isServer = b.target.startsWith(':server:');
+              return (
+                <button
+                  key={`${b.networkId}::${b.target}`}
+                  type="button"
+                  onClick={() => {
+                    useBuffersStore.getState().activate(b.networkId, b.target);
+                    setSwitcherOpen(false);
+                  }}
+                  className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                >
+                  <span className="font-medium text-[var(--text-primary)]">
+                    {b.networkId == null ? 'System Console' : isServer ? netName || 'Server' : b.target}
+                  </span>
+                  <span className="text-[var(--text-muted)]">
+                    {b.networkId == null ? 'Lurkr' : isServer ? 'Server' : netName}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
       </AppModal>

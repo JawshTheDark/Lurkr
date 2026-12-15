@@ -217,9 +217,11 @@ describe('Lurkr 2.9+ upstream feature parity suite', () => {
         ],
       },
     } as any);
+    useBuffersStore.getState().ensure(1, ':server:1', 200);
     useBuffersStore.setState((s) => ({
       buffers: {
         ...s.buffers,
+        '1:::server:1': { ...s.buffers['1:::server:1'], unread: 18 },
         '1::#dev': { ...s.buffers['1::#dev'], unread: 2, highlighted: 1 },
         '1::#active': { ...s.buffers['1::#active'], unread: 1 },
       },
@@ -287,9 +289,12 @@ describe('Lurkr 2.9+ upstream feature parity suite', () => {
     // Activity bell reflects channelHighlights (1)
     const bellBtn = container.querySelector('[data-testid="activity-bell-btn"]') as HTMLButtonElement;
     expect(bellBtn.title).toContain('1 highlight');
-    // `#muted` hidden under folded + hide_muted, `#active` stays visible when folded
+    // `#muted` hidden under folded + hide_muted, `#active` stays visible when folded, `:server:1` never leaks as a child row
     expect(container.textContent).not.toContain('#muted');
     expect(container.textContent).toContain('#active');
+    expect(container.textContent).not.toContain(':server:1');
+    const serverBadge = container.querySelector('button[title="Open Libera server buffer"]') as HTMLButtonElement;
+    expect(serverBadge?.textContent).toBe('18');
 
     // cycleActiveBuffer steps through visible rows only (#dev in category, :server:1, #active; skips #muted)
     useBuffersStore.getState().activate(1, '#dev');

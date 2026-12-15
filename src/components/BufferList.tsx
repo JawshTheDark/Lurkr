@@ -476,6 +476,13 @@ export const BufferList: React.FC<BufferListProps> = ({
     },
   ) => {
     const labelOverride = options?.labelOverride;
+    const resolvedLabel =
+      labelOverride ||
+      (buf.kind === 'server'
+        ? networks.find((n) => n.id === buf.networkId)?.name || buf.target
+        : buf.kind === 'system'
+          ? 'System Console'
+          : buf.target);
     const showNetTag = options?.showNetTag;
     const k = bufferKey(buf.networkId, buf.target);
     const isActive = activeKey === k;
@@ -568,7 +575,7 @@ export const BufferList: React.FC<BufferListProps> = ({
             opacity: inactiveChannel ? 0.6 : 1,
           }}
         >
-          {labelOverride || buf.target}
+          {resolvedLabel}
           {showNetTag && (
             <span style={{ color: 'var(--fg-muted)', fontSize: '0.8em', marginLeft: '4px' }}>
               ({showNetTag})
@@ -1125,13 +1132,10 @@ export const BufferList: React.FC<BufferListProps> = ({
 
           const openRows = [...pinnedBufs, ...unpinnedBufs];
           const shownNetBufs = folded
-            ? closedNetworkRows(
-                serverBuf ? [serverBuf, ...openRows] : openRows,
-                {
-                  isUnread: (b) => b.unread > 0 && !isRowMuted(b),
-                  isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
-                },
-              )
+            ? closedNetworkRows(openRows, {
+                isUnread: (b) => b.unread > 0 && !isRowMuted(b),
+                isActive: (b) => activeKey === bufferKey(b.networkId, b.target),
+              })
             : openRows;
 
           const reorderPin = (fromTarget: string, toTarget: string) => {
@@ -1198,6 +1202,48 @@ export const BufferList: React.FC<BufferListProps> = ({
                 <span style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--buffer-header, var(--fg))' }}>
                   {net.name}
                 </span>
+                {folded && serverBuf && serverBuf.highlighted > 0 ? (
+                  <button
+                    type="button"
+                    title={`Open ${net.name} server buffer`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectBuf(net.id, serverBuf.target);
+                    }}
+                    style={{
+                      background: 'var(--buffer-highlight)',
+                      color: '#000',
+                      border: 'none',
+                      borderRadius: '10px',
+                      padding: '0 6px',
+                      fontSize: '0.75em',
+                      fontWeight: 700,
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {serverBuf.highlighted}
+                  </button>
+                ) : folded && serverBuf && serverBuf.unread > 0 ? (
+                  <button
+                    type="button"
+                    title={`Open ${net.name} server buffer`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      selectBuf(net.id, serverBuf.target);
+                    }}
+                    style={{
+                      background: 'var(--alt-bg)',
+                      color: 'var(--buffer-unread)',
+                      border: '1px solid var(--buffer-border, var(--border))',
+                      borderRadius: '10px',
+                      padding: '0 6px',
+                      fontSize: '0.75em',
+                      cursor: 'pointer',
+                    }}
+                  >
+                    {serverBuf.unread}
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   title="Join channel"
