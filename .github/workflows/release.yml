@@ -20,7 +20,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest] # macos-latest temporarily disabled (runner queue timeouts)
+        os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -65,13 +65,12 @@ jobs:
             paths: |
               release/*-win-*.exe
               release/*-win-*.zip
-          # Temporarily disabled while GitHub Actions macOS runners hit queue capacity timeouts
-          # - label: macOS Universal (DMG & Zip)
-          #   os: macos-latest
-          #   cmd: npm run package:mac
-          #   paths: |
-          #     release/*-mac-universal.dmg
-          #     release/*-mac-universal.zip
+          - label: macOS Universal (DMG & Zip)
+            os: macos-latest
+            cmd: npm run package:mac
+            paths: |
+              release/*-mac-universal.dmg
+              release/*-mac-universal.zip
           - label: Linux x64 (AppImage & tar.gz)
             os: ubuntu-latest
             cmd: npm run package:linux:release
