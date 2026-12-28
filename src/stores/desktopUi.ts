@@ -28,6 +28,7 @@ interface DesktopUiState {
   shortcutsOpen: boolean;
   promptKind: IrcPromptKind | null;
   profileEditorNetworkId: number | null;
+  fishModalTarget: { networkId: number; target: string } | null;
   requestedSettingsSection: string | null;
   loginShowServerConfigNonce: number;
   pasteImageNonce: number;
@@ -51,6 +52,8 @@ interface DesktopUiState {
   closePrompt: () => void;
   openProfileEditor: (networkId: number) => void;
   closeProfileEditor: () => void;
+  openFishModal: (networkId: number, target: string) => void;
+  closeFishModal: () => void;
   requestSettingsSection: (section: string | null) => void;
   triggerLoginServerConfig: () => void;
   triggerPasteImage: () => void;
@@ -76,6 +79,7 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   shortcutsOpen: false,
   promptKind: null,
   profileEditorNetworkId: null,
+  fishModalTarget: null,
   requestedSettingsSection: null,
   loginShowServerConfigNonce: 0,
   pasteImageNonce: 0,
@@ -94,6 +98,8 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
   closePrompt: () => set({ promptKind: null }),
   openProfileEditor: (networkId) => set({ profileEditorNetworkId: networkId }),
   closeProfileEditor: () => set({ profileEditorNetworkId: null }),
+  openFishModal: (networkId, target) => set({ fishModalTarget: { networkId, target } }),
+  closeFishModal: () => set({ fishModalTarget: null }),
   requestSettingsSection: (section) => set({ requestedSettingsSection: section }),
   triggerLoginServerConfig: () =>
     set((s) => ({ loginShowServerConfigNonce: s.loginShowServerConfigNonce + 1 })),
@@ -123,6 +129,7 @@ export const useDesktopUiStore = create<DesktopUiState>((set) => ({
       commandsOpen: false,
       shortcutsOpen: false,
       promptKind: null,
+      fishModalTarget: null,
       requestedSettingsSection: null,
       pendingChatAction: null,
       pendingComposeInsert: null,

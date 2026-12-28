@@ -29,6 +29,8 @@ import { useFavoritesStore } from '../stores/favorites.js';
 import { useCategoriesStore } from '../stores/categories.js';
 import { useNicklistCollapseStore } from '../stores/nicklistCollapse.js';
 import { useChannelNotifyStore } from '../stores/channelNotify.js';
+import { useBufferNumbersStore } from '../stores/bufferNumbers.js';
+import { useLocalFishKeysStore } from '../stores/localFishKeys.js';
 
 export interface BufferLifecycleParticipant {
   /** Remove every trace of (networkId, target) from this store. */
@@ -48,6 +50,7 @@ const participants: Array<() => Partial<BufferLifecycleParticipant>> = [
   () => useNavHistoryStore.getState(),
   () => useRecentBuffersStore.getState(),
   () => useDraftStore.getState(),
+  () => useInputHistoryStore.getState(),
   () => usePinsStore.getState(),
   () => useFavoritesStore.getState(),
   () => useCategoriesStore.getState(),
@@ -72,9 +75,24 @@ function canonicalTarget(networkId: number | string | null, target: string): str
 }
 
 /** The buffer is gone (buffer-closed): sweep every participating store. */
-export function bufferClosed(networkId: number | string | null, target: string): void {
-  const canonical = canonicalTarget(networkId, target);
-  for (const get of participants) get().dropBuffer?.(networkId, canonical);
+export function bufferClosed(
+  networkId: number | string | null,
+  target: string,
+  bufferId?: number | null,
+): void {
+  const buffers = useBuffersStore.getState();
+  const byId = typeof bufferId === 'number' ? buffers.byId(bufferId) : null;
+  const resolvedNid = byId?.networkId ?? networkId;
+  const resolvedTarget = byId?.target ?? target;
+  const canonical = canonicalTarget(resolvedNid, resolvedTarget);
+  const closeId =
+    typeof bufferId === 'number'
+      ? bufferId
+      : findBufferByTarget(resolvedNid, canonical)?.id;
+  for (const get of participants) get().dropBuffer?.(resolvedNid, canonical);
+  if (typeof closeId === 'number') {
+    useBufferNumbersStore.getState().closeBuffer(closeId);
+  }
 }
 
 /** The buffer changed names (buffer-renamed, same id): rekey every
@@ -117,8 +135,15 @@ export function applyBufferRenamed(payload: {
     const buffers = useBuffersStore.getState();
     const absorbedKey = mergedFromBufferId != null ? bufferKeyForId(mergedFromBufferId) : undefined;
     const absorbed = absorbedKey ? buffers.byKey(absorbedKey) : null;
+    if (typeof mergedFromBufferId === 'number' && typeof bufferId === 'number' && mergedFromBufferId !== bufferId) {
+      usePinsStore.getState().absorbBuffer(mergedFromBufferId, bufferId);
+      useNicklistCollapseStore.getState().absorbBuffer(mergedFromBufferId, bufferId);
+      useChannelNotifyStore.getState().absorbBuffer(mergedFromBufferId, bufferId);
+      useInputHistoryStore.getState().absorbBuffer(mergedFromBufferId, bufferId);
+      useBufferNumbersStore.getState().absorbBuffer(mergedFromBufferId, bufferId);
+    }
     if (absorbed) {
-      bufferClosed(absorbed.networkId, absorbed.target);
+      bufferClosed(absorbed.networkId, absorbed.target, mergedFromBufferId);
     } else {
       // Absorbed id unknown locally (optimistically-created row merged before
       // any id-carrying frame): fall back to the DM orientation — but never
@@ -126,11 +151,18 @@ export function applyBufferRenamed(payload: {
       // surviving id.
       const atTo = findBufferByTarget(networkId, to);
       if (atTo && !(typeof bufferId === 'number' && atTo.id === bufferId)) {
-        bufferClosed(networkId, to);
+        bufferClosed(networkId, to, atTo.id);
       }
     }
   }
   bufferRenamed(networkId, from, to);
+  if (networkId != null) {
+    useLocalFishKeysStore.getState().renameTarget(networkId, from, to);
+  }
+  if (typeof bufferId === 'number') {
+    usePinsStore.getState().renameBuffer(bufferId, to);
+    useChannelNotifyStore.getState().renameBuffer(bufferId, to);
+  }
   const buffers = useBuffersStore.getState();
   let buf = findBufferByTarget(networkId, to);
   if (!buf && merged && typeof bufferId === 'number' && networkId != null) {

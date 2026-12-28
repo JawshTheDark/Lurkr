@@ -22,6 +22,7 @@ import {
   UserPen,
 } from 'lucide-react';
 import { AppModal } from './AppModal';
+import { FishEncryptionSection } from './FishKeyModal';
 import { LinkedText } from './LinkedText';
 import { NickMetadataEditor } from './NickMetadataEditor';
 import { ownMetadataRefusal } from '../lib/commands/metadata';
@@ -1146,6 +1147,17 @@ export const WhoisModal: React.FC = () => {
           {networkId != null && resolvedNick && !isSelf && (
             <SectionCard title="Private Metadata Overrides">
               <NickMetadataEditor networkId={networkId} nick={resolvedNick} />
+            </SectionCard>
+          )}
+
+          {networkId != null && resolvedNick && !isSelf && (
+            <SectionCard title="Blowfish Encryption">
+              <FishEncryptionSection
+                networkId={networkId}
+                target={resolvedNick}
+                issuingTarget={resolvedNick}
+                inline
+              />
             </SectionCard>
           )}
 

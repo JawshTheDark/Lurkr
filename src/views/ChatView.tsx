@@ -20,6 +20,10 @@ import {
 } from 'lucide-react';
 import { useBuffersStore, type BufferMessage } from '../stores/buffers';
 import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
+import { useBufferNumbersStore } from '../stores/bufferNumbers';
+import { usePinsStore } from '../stores/pins';
+import { useRecentBuffersStore } from '../stores/recentBuffers';
 import { activeBufferFrom, isNetworkOper, useNetworksStore, type Network } from '../stores/networks';
 import { useOperStore } from '../stores/oper';
 import { useSearchStore } from '../stores/search';
@@ -28,8 +32,10 @@ import { useNicklistCollapseStore } from '../stores/nicklistCollapse';
 import { useSettingsStore } from '../stores/settings';
 import { useDesktopUiStore } from '../stores/desktopUi';
 import { isChannelTarget } from '../shared/channels';
+import { parseBufferNumber } from '../shared/bufferNumbers';
 import { SYSTEM_KEY, isVirtualKey, virtualConfig } from '../lib/virtualBuffers';
 import { cycleActiveBuffer } from '../utils/cycleBuffers';
+import { matchSwitcherRows, smartSortRows } from '../utils/switcherSort';
 import { buildCapabilityContext, formatServerSummary } from '../lib/networkCapabilities';
 import { useViewport } from '../hooks/useViewport';
 import { BufferList } from '../components/BufferList';
@@ -52,6 +58,7 @@ import { IgnoreModal } from '../components/IgnoreModal';
 import { WhoisModal } from '../components/WhoisModal';
 import { ProfileEditorModal } from '../components/ProfileEditorModal';
 import { DccModal } from '../components/DccModal';
+import { FishKeyModal } from '../components/FishKeyModal';
 import { OperToolbar } from '../components/OperToolbar';
 import { OperConsoleModal } from '../components/OperConsoleModal';
 import { AppModal } from '../components/AppModal';
@@ -77,9 +84,24 @@ export const ChatView: React.FC = () => {
   const buffers = useBuffersStore((s) => s.buffers);
   const fishByNet = useFishTargetsStore((s) => s.byNetwork);
   void fishByNet;
-  const isFishEncrypted = activeBuffer
+  const localFishEntries = useLocalFishKeysStore((s) => s.entries);
+  void localFishEntries;
+  const bufferNumberEntries = useBufferNumbersStore((s) => s.entries);
+  void bufferNumberEntries;
+  const pinsByNet = usePinsStore((s) => s.byNetwork);
+  void pinsByNet;
+  const recentKeys = useRecentBuffersStore((s) => s.keys);
+  void recentKeys;
+  const hasServerFish = activeBuffer
     ? useFishTargetsStore.getState().hasKey(activeBuffer.networkId, activeBuffer.target)
     : false;
+  const activeLocalFish = activeBuffer
+    ? useLocalFishKeysStore.getState().getKey(activeBuffer.networkId, activeBuffer.target)
+    : null;
+  const isFishEncrypted =
+    !!activeBuffer &&
+    !activeBuffer.target.startsWith(':server:') &&
+    (hasServerFish || !!activeLocalFish);
   const virtualCfg = virtualConfig(activeKey);
   const activeBufferObj = isVirtualKey(activeKey)
     ? buffers[activeKey!]
@@ -119,6 +141,11 @@ export const ChatView: React.FC = () => {
   // Quick Switcher (Ctrl/Cmd+K)
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const [switcherQuery, setSwitcherQuery] = useState('');
+  const [switcherIdx, setSwitcherIdx] = useState(0);
+
+  useEffect(() => {
+    setSwitcherIdx(0);
+  }, [switcherQuery, switcherOpen]);
 
   useEffect(() => {
     if (!pendingChatAction) return;
@@ -213,24 +240,72 @@ export const ChatView: React.FC = () => {
   }, [activeBuffer?.networkId, activeBuffer?.target, networks]);
 
   const switcherItems = useMemo(() => {
-    const q = switcherQuery.trim().toLowerCase();
-    return Object.values(buffers)
-      .filter((b) => {
-        if (!q) return true;
-        if (b.target.toLowerCase().includes(q)) return true;
-        if (b.networkId == null) {
-          return (
-            'system console'.includes(q) || 'lurker'.includes(q) || 'lurkr'.includes(q)
-          );
-        }
-        if (b.target.startsWith(':server:')) {
-          const netName = networks.find((n) => n.id === b.networkId)?.name || '';
-          return netName.toLowerCase().includes(q) || 'server'.includes(q);
-        }
-        return false;
-      })
-      .slice(0, 30);
-  }, [buffers, networks, switcherQuery]);
+    void fishByNet;
+    void localFishEntries;
+    void bufferNumberEntries;
+    void pinsByNet;
+    void recentKeys;
+
+    const allRows = Object.values(buffers).map((b) => {
+      const key = b.networkId == null ? b.target : `${b.networkId}::${b.target}`;
+      const isServer = b.target.startsWith(':server:');
+      const netName =
+        b.networkId == null
+          ? 'Lurkr'
+          : isServer
+            ? 'Server'
+            : networks.find((n) => n.id === b.networkId)?.name || '';
+      const label =
+        b.networkId == null
+          ? virtualConfig(b.target)?.label || 'System Console'
+          : isServer
+            ? networks.find((n) => n.id === b.networkId)?.name || 'Server'
+            : b.target;
+      const number =
+        b.id != null ? useBufferNumbersStore.getState().numberOf(b.id) : null;
+      const pinned =
+        b.networkId != null && usePinsStore.getState().isPinned(b.networkId, b.target);
+      const fish =
+        b.networkId != null &&
+        !isServer &&
+        (useFishTargetsStore.getState().hasKey(b.networkId, b.target) ||
+          useLocalFishKeysStore.getState().hasKey(b.networkId, b.target));
+      return {
+        buf: b,
+        key,
+        number,
+        pinned,
+        unread: b.unread || 0,
+        highlighted: b.highlighted || 0,
+        fish,
+        label,
+        networkName: netName,
+        sortKey: `${label.toLowerCase()}::${netName.toLowerCase()}`,
+      };
+    });
+
+    const sorted = smartSortRows(allRows, {
+      recencyRank: (k) => useRecentBuffersStore.getState().rank(k),
+    });
+
+    const qTrim = switcherQuery.trim();
+    if (!qTrim) return sorted.slice(0, 30);
+
+    const num = parseBufferNumber(qTrim);
+    const byNumber = num !== null ? sorted.filter((r) => r.number === num) : [];
+    const rest = num !== null ? sorted.filter((r) => r.number !== num) : sorted;
+    const { byName, byNetwork } = matchSwitcherRows(rest, qTrim.toLowerCase());
+    return [...byNumber, ...byName, ...byNetwork].slice(0, 30);
+  }, [
+    buffers,
+    networks,
+    switcherQuery,
+    fishByNet,
+    localFishEntries,
+    bufferNumberEntries,
+    pinsByNet,
+    recentKeys,
+  ]);
 
   const isChannel = activeBuffer ? isChannelTarget(activeBuffer.target) : false;
   const showMembersDesktop = !isMobile && isChannel && !nicklistCollapsed;
@@ -376,18 +451,29 @@ export const ChatView: React.FC = () => {
                       : activeBuffer.target}
                   </span>
                   {isFishEncrypted && (
-                    <span
-                      title="Encrypted with a FiSH key"
-                      className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400 shrink-0"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        useDesktopUiStore
+                          .getState()
+                          .openFishModal(activeBuffer.networkId, activeBuffer.target)
+                      }
+                      title={
+                        hasServerFish
+                          ? 'Encrypted with Server FiSH key (click to manage)'
+                          : `Encrypted with Local Blowfish ${activeLocalFish?.mode.toUpperCase()} (click to manage)`
+                      }
+                      className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-400 hover:bg-emerald-500/25 shrink-0"
                     >
                       <Lock className="w-2.5 h-2.5" aria-label="Encrypted with FiSH" />
                       FiSH
-                    </span>
+                    </button>
                   )}
                   {activeBufferObj?.topic && (
                     <ScrollingTopic
                       topic={activeBufferObj.topic}
                       networkId={activeBuffer.networkId}
+                      target={activeBuffer.target}
                     />
                   )}
                 </div>
@@ -401,6 +487,25 @@ export const ChatView: React.FC = () => {
             <div className="flex items-center gap-1 shrink-0">
               {activeBuffer && (
                 <>
+                  {!activeBuffer.target.startsWith(':server:') && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        useDesktopUiStore
+                          .getState()
+                          .openFishModal(activeBuffer.networkId, activeBuffer.target)
+                      }
+                      className={`rounded-lg p-1.5 transition-colors ${
+                        isFishEncrypted
+                          ? 'text-emerald-400 hover:bg-emerald-500/15'
+                          : 'text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)]'
+                      }`}
+                      title="Blowfish Encryption (/blowfish)"
+                      aria-label="Blowfish Encryption"
+                    >
+                      <Lock className="w-4 h-4" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() =>
@@ -633,6 +738,7 @@ export const ChatView: React.FC = () => {
       <ProfileEditorModal />
       <OperConsoleModal />
       <DccModal />
+      <FishKeyModal />
 
       {/* Quick Switcher (Ctrl/Cmd+K) */}
       <AppModal
@@ -647,32 +753,79 @@ export const ChatView: React.FC = () => {
             autoFocus
             value={switcherQuery}
             onChange={(e) => setSwitcherQuery(e.target.value)}
-            placeholder="Jump to channel or DM..."
+            onKeyDown={(e) => {
+              if (!switcherItems.length) return;
+              if (e.key === 'ArrowDown') {
+                e.preventDefault();
+                setSwitcherIdx((i) => (i + 1) % switcherItems.length);
+              } else if (e.key === 'ArrowUp') {
+                e.preventDefault();
+                setSwitcherIdx((i) => (i - 1 + switcherItems.length) % switcherItems.length);
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                const picked = switcherItems[switcherIdx] ?? switcherItems[0];
+                if (picked) {
+                  useBuffersStore.getState().activate(picked.buf.networkId, picked.buf.target);
+                  setSwitcherOpen(false);
+                }
+              }
+            }}
+            placeholder="Jump to channel, DM, or buffer number..."
             className="w-full rounded-lg border border-[var(--border)] bg-[var(--bg-primary)] px-3 py-2 text-sm text-[var(--text-primary)] focus:border-[var(--accent)] focus:outline-none"
           />
           <div className="max-h-72 overflow-y-auto space-y-1">
-            {switcherItems.map((b) => {
-              const netName = networks.find((n) => n.id === b.networkId)?.name;
-              const isServer = b.target.startsWith(':server:');
+            {switcherItems.map((row, idx) => {
+              const b = row.buf;
+              const isSelected = idx === switcherIdx;
               return (
                 <button
-                  key={`${b.networkId}::${b.target}`}
+                  key={row.key}
                   type="button"
+                  onMouseEnter={() => setSwitcherIdx(idx)}
                   onClick={() => {
                     useBuffersStore.getState().activate(b.networkId, b.target);
                     setSwitcherOpen(false);
                   }}
-                  className="w-full flex items-center justify-between rounded-lg px-3 py-2 text-left text-xs hover:bg-[var(--bg-hover)]"
+                  className={`w-full flex items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-xs ${
+                    isSelected
+                      ? 'bg-[var(--accent)]/15 border border-[var(--accent)]/35'
+                      : 'border border-transparent hover:bg-[var(--bg-hover)]'
+                  }`}
                 >
-                  <span className="font-medium text-[var(--text-primary)]">
-                    {b.networkId == null ? 'System Console' : isServer ? netName || 'Server' : b.target}
+                  <span className="flex items-center gap-1.5 min-w-0">
+                    {row.number != null && (
+                      <span className="rounded bg-[var(--bg-secondary)] px-1.5 py-0.5 text-[10px] font-mono text-[var(--fg-muted)] shrink-0">
+                        #{row.number}
+                      </span>
+                    )}
+                    <span className="font-medium text-[var(--text-primary)] truncate">
+                      {row.label}
+                    </span>
+                    {row.fish && (
+                      <Lock className="w-3 h-3 text-emerald-400 shrink-0" aria-label="FiSH encrypted" />
+                    )}
                   </span>
-                  <span className="text-[var(--text-muted)]">
-                    {b.networkId == null ? 'Lurkr' : isServer ? 'Server' : netName}
+                  <span className="flex items-center gap-2 shrink-0">
+                    {row.highlighted > 0 && (
+                      <span className="rounded-full bg-[var(--buffer-highlight,var(--bad))] px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                        {row.highlighted}
+                      </span>
+                    )}
+                    {row.unread > 0 && row.highlighted === 0 && (
+                      <span className="rounded-full bg-[var(--accent)]/20 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--accent)]">
+                        {row.unread}
+                      </span>
+                    )}
+                    <span className="text-[var(--text-muted)]">{row.networkName}</span>
                   </span>
                 </button>
               );
             })}
+            {switcherItems.length === 0 && (
+              <p className="m-0 py-4 text-center text-xs text-[var(--text-muted)]">
+                No matching buffers
+              </p>
+            )}
           </div>
         </div>
       </AppModal>

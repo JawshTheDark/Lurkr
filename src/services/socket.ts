@@ -8,6 +8,9 @@ import { WS_CLOSE_SESSION_REVOKED } from '../shared/wsCloseCodes';
 import { isChannelTarget } from '../shared/channels';
 import { seenEventCursor, setSeenEventCursor } from '../lib/seenEventCursor';
 import { bufferClosed, applyBufferRenamed } from '../lib/bufferLifecycle';
+import { flushMarkRead, resetMarkRead } from '../lib/markReadQueue';
+import { parseDh1080 } from '../lib/fish/dh1080';
+import { sameName } from '../utils/foldName';
 import { previewableEventTexts } from '../utils/previewEvents';
 import { makeClientId } from '../utils/clientId';
 import { primePreviews } from '../hooks/useLinkPreview';
@@ -15,6 +18,7 @@ import { notifyForEvent, playSound } from './notifier';
 import { useAuthStore } from '../stores/auth';
 import { useAvatarSetsStore } from '../stores/avatarSets';
 import { useBookmarksStore } from '../stores/bookmarks';
+import { useBufferNumbersStore } from '../stores/bufferNumbers';
 import {
   useBuffersStore,
   resetNamesAsked,
@@ -27,9 +31,10 @@ import { useChannelNotifyStore } from '../stores/channelNotify';
 import { useConfigStore } from '../stores/config';
 import { useDataExportStore } from '../stores/dataExport';
 import { useDccStore } from '../stores/dcc';
-import { useDraftStore } from '../stores/drafts';
+import { useDraftStore, pendingReplyFrom } from '../stores/drafts';
 import { useFavoritesStore } from '../stores/favorites';
 import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
 import { useHighlightRulesStore } from '../stores/highlightRules';
 import { useHighlightsStore } from '../stores/highlights';
 import { useIgnoresStore } from '../stores/ignores';
@@ -333,6 +338,19 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
   const networks = useNetworksStore.getState();
   const buffers = useBuffersStore.getState();
   networks.applySnapshot(snapshot);
+  for (const n of networks.networks) {
+    if (typeof n.server_buffer_id === 'number') {
+      buffers.ensure(n.id, `:server:${n.id}`, n.server_buffer_id);
+    }
+  }
+  for (const net of snapshot || []) {
+    if (typeof net?.serverBufferId === 'number') {
+      buffers.ensure(net.networkId, `:server:${net.networkId}`, net.serverBufferId);
+    }
+    for (const ch of net.channels || []) {
+      buffers.ensure(net.networkId, ch.name, ch.bufferId);
+    }
+  }
   usePinsStore.getState().applySnapshot(snapshot);
   useNicklistCollapseStore.getState().applySnapshot(snapshot);
   useChannelNotifyStore.getState().applySnapshot(snapshot);
@@ -350,6 +368,7 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
 
   for (const net of snapshot || []) {
     for (const ch of net.channels || []) {
+      buffers.ensure(net.networkId, ch.name, ch.bufferId);
       const normalized = (ch.members || []).map((m: any) =>
         typeof m === 'string'
           ? { nick: m, modes: [], away: false }
@@ -375,9 +394,49 @@ function applySnapshot(snapshot: any[], globalIgnores: any[] = []): void {
   }
 }
 
-function takeLive(event: any): { news: boolean; shown: boolean } {
-  const outcome = useBuffersStore.getState().pushLive(event);
-  return { news: outcome === 'shown' || outcome === 'detached', shown: outcome === 'shown' };
+function decorateLocalFishEvent(event: any): any {
+  if (!event || event.networkId == null || !event.target) return event;
+  const localFish = useLocalFishKeysStore.getState();
+  if (!localFish.hasKey(event.networkId, event.target)) return event;
+  if (typeof event.text === 'string' && !event.fish) {
+    const decoded = localFish.decryptText(event.networkId, event.target, event.text, {
+      fromPeer: !event.self,
+    });
+    if (decoded) {
+      return {
+        ...event,
+        text: decoded.text,
+        fish: true,
+        fishFailed: false,
+        fishPlain: false,
+        fishLocal: true,
+      };
+    }
+    if (!event.fishFailed && event.type === 'message' && !event.fishPlain) {
+      return { ...event, fishPlain: true };
+    }
+  }
+  if (typeof event.topic === 'string' && (event.type === 'topic' || event.type === 'channel-topic')) {
+    const decodedTopic = localFish.decryptText(event.networkId, event.target, event.topic);
+    if (decodedTopic) {
+      return { ...event, topic: decodedTopic.text, fish: true };
+    }
+  }
+  return event;
+}
+
+function takeLive(event: any): { news: boolean; shown: boolean; event: any } {
+  const decorated = decorateLocalFishEvent(event);
+  const outcome = useBuffersStore.getState().pushLive(decorated);
+  if (
+    outcome !== 'none' &&
+    decorated.networkId != null &&
+    decorated.target &&
+    useBuffersStore.getState().claimPendingOpen(decorated.networkId, decorated.target)
+  ) {
+    useBuffersStore.getState().activate(decorated.networkId, decorated.target);
+  }
+  return { news: outcome === 'shown' || outcome === 'detached', shown: outcome === 'shown', event: decorated };
 }
 
 function maybeInspectServerBuffer(
@@ -459,6 +518,9 @@ function handleIrcEvent(event: any): void {
     }
   }
 
+  if (event.target && typeof event.bufferId === 'number' && !['typing', 'channel-parted', 'join-error'].includes(event.type)) {
+    buffers.ensure(event.networkId ?? null, event.target, event.bufferId);
+  }
   let isNews = false;
   switch (event.type) {
     case 'state':
@@ -476,45 +538,91 @@ function handleIrcEvent(event: any): void {
     case 'message':
     case 'action': {
       const res = takeLive(event);
+      const liveEv = res.event;
       isNews = res.news;
       if (res.news) {
-        if (event.target && event.nick && event.networkId != null) {
-          buffers.recordSpeaker(event.networkId, event.target, event.nick, Date.now());
+        if (liveEv.target && liveEv.nick && liveEv.networkId != null) {
+          buffers.recordSpeaker(liveEv.networkId, liveEv.target, liveEv.nick, Date.now());
         }
-        const isDmMsg = !isChannelTarget(event.target);
+        const isDmMsg = !isChannelTarget(liveEv.target);
         const ignoreVerdict =
-          event.networkId != null
-            ? useIgnoresStore.getState().evaluate(Number(event.networkId), {
-                nick: event.nick || '',
-                userhost: event.userhost || null,
-                target: event.target || '',
-                text: event.text || '',
-                type: event.type || 'message',
+          liveEv.networkId != null
+            ? useIgnoresStore.getState().evaluate(Number(liveEv.networkId), {
+                nick: liveEv.nick || '',
+                userhost: liveEv.userhost || null,
+                target: liveEv.target || '',
+                text: liveEv.text || '',
+                type: liveEv.type || 'message',
                 isDm: isDmMsg,
               })
             : { hide: false, nohilight: false, nonotify: false };
-        const effectiveMatch = !!event.matched && !ignoreVerdict.nohilight;
-        if (!ignoreVerdict.hide && (effectiveMatch || (isDmMsg && !event.self))) {
+        const effectiveMatch = !!liveEv.matched && !ignoreVerdict.nohilight;
+        if (!ignoreVerdict.hide && (effectiveMatch || (isDmMsg && !liveEv.self))) {
           useHighlightsStore.getState().prepend({
-            id: event.id,
+            id: liveEv.id,
             kind: effectiveMatch ? 'highlight' : 'dm',
-            networkId: event.networkId,
-            target: event.target,
-            ...(event.bufferId != null ? { bufferId: event.bufferId } : {}),
-            nick: event.nick,
-            type: event.type,
-            text: event.text,
-            createdAt: event.time || new Date().toISOString(),
+            networkId: liveEv.networkId,
+            target: liveEv.target,
+            ...(liveEv.bufferId != null ? { bufferId: liveEv.bufferId } : {}),
+            nick: liveEv.nick,
+            type: liveEv.type,
+            text: liveEv.text,
+            createdAt: liveEv.time || new Date().toISOString(),
           });
         }
-        if (!event.replay) notifyForEvent(event);
+        if (!liveEv.replay) notifyForEvent(liveEv);
       }
-      if (res.shown) primeEventPreviews([event]);
+      if (res.shown) primeEventPreviews([liveEv]);
       break;
     }
     case 'notice': {
       const res = takeLive(event);
       isNews = res.news;
+      if (
+        res.news &&
+        !event.replay &&
+        !event.self &&
+        event.networkId != null &&
+        event.nick &&
+        typeof event.text === 'string' &&
+        !useFishTargetsStore.getState().hasKey(event.networkId, event.nick)
+      ) {
+        const dh = parseDh1080(event.text);
+        if (dh) {
+          const localFish = useLocalFishKeysStore.getState();
+          const shouldHandle =
+            dh.kind === 'finish' ||
+            localFish.autoAnswerDh1080 ||
+            localFish.hasKey(event.networkId, event.nick);
+          if (shouldHandle) {
+            const outcome = localFish.handleLocalKeyx(event.networkId, event.nick, event.text);
+            if (outcome.kind === 'keyed') {
+              if (outcome.reply) {
+                send({ type: 'raw', networkId: event.networkId, line: `NOTICE ${event.nick} :${outcome.reply}` });
+              }
+              buffers.pushMessage({
+                networkId: event.networkId,
+                target: event.target || event.nick,
+                type: 'e2e',
+                level: 'info',
+                text: outcome.replaced
+                  ? `${event.nick} exchanged a new local Blowfish key (${outcome.mode.toUpperCase()}).`
+                  : `Local Blowfish key exchanged with ${event.nick} (${outcome.mode.toUpperCase()}).`,
+                time: new Date().toISOString(),
+              });
+            } else if (outcome.kind === 'error' && dh.kind === 'finish') {
+              buffers.pushMessage({
+                networkId: event.networkId,
+                target: event.target || event.nick,
+                type: 'e2e',
+                level: 'warn',
+                text: `Local Blowfish key exchange with ${event.nick} failed: ${outcome.reason}.`,
+                time: new Date().toISOString(),
+              });
+            }
+          }
+        }
+      }
       if (res.news && !event.replay && event.matched) notifyForEvent(event);
       if (res.shown) primeEventPreviews([event]);
       break;
@@ -681,9 +789,13 @@ function handleIrcEvent(event: any): void {
       const channel = event.channel || event.target;
       if (channel) {
         clearNamesAskedForChannel(event.networkId, channel);
-        buffers.setJoined(event.networkId, channel, true);
-        if (buffers.confirmPendingJoin(event.networkId, channel)) {
-          buffers.activate(event.networkId, channel);
+        const joinedBuf = buffers.ensure(event.networkId, channel, event.bufferId);
+        buffers.setJoined(event.networkId, joinedBuf.target, true);
+        if (
+          buffers.confirmPendingJoin(event.networkId, joinedBuf.target) ||
+          buffers.claimPendingOpen(event.networkId, joinedBuf.target)
+        ) {
+          buffers.activate(event.networkId, joinedBuf.target);
         }
       }
       break;
@@ -737,7 +849,9 @@ function handleIrcEvent(event: any): void {
                 nick: event.from,
                 passive: !!event.passive,
                 secure: !!event.secure,
-              });
+              }).then(() => {
+                buffers.activateWhenHere(event.networkId, `=${event.from}`);
+              }).catch(() => {});
             },
           },
           {
@@ -928,6 +1042,9 @@ function handleMessage(raw: string): void {
           payload.sections as SectionFolds | undefined,
         );
     }
+    if (Array.isArray(payload.bufferNumbers)) {
+      useBufferNumbersStore.getState().apply(payload.bufferNumbers);
+    }
     if (Array.isArray(payload.drafts)) {
       useDraftStore.getState().seed(payload.drafts);
     }
@@ -952,8 +1069,20 @@ function handleMessage(raw: string): void {
 
   if (payload.kind === 'backlog') {
     const nid = payload.networkId ?? null;
-    const target = payload.target;
+    let target = payload.target;
     if (!target) return;
+    if (typeof payload.bufferId === 'number' && nid != null) {
+      const held = buffers.byId(payload.bufferId);
+      if (held?.networkId != null && !sameName(held.networkId, held.target, target)) {
+        applyBufferRenamed({
+          networkId: held.networkId,
+          from: held.target,
+          to: target,
+          bufferId: payload.bufferId,
+        });
+      }
+      if (held?.target) target = held.target;
+    }
     const events = payload.events || [];
     if (nid != null && Array.isArray(events)) {
       for (const e of events) trackSeenId(e?.id);
@@ -982,11 +1111,22 @@ function handleMessage(raw: string): void {
       hasMoreOlder: payload.hasMoreOlder,
       bufferId: payload.bufferId,
     });
+    if (Array.isArray(payload.inputHistory)) {
+      const replies = Array.isArray(payload.inputHistoryReplies)
+        ? payload.inputHistoryReplies.map((r: any) => pendingReplyFrom(r))
+        : undefined;
+      useInputHistoryStore
+        .getState()
+        .seedBuffer(nid, target, payload.inputHistory, replies, payload.bufferId);
+    }
     if ('clearedBeforeId' in payload || 'clearedAt' in payload) {
       buffers.applyClearedState(nid, target, {
         clearedBeforeId: payload.clearedBeforeId,
         clearedAt: payload.clearedAt,
       });
+    }
+    if (nid != null && buffers.claimPendingOpen(nid, target)) {
+      buffers.activate(nid, target);
     }
     maybeClearStaleNamesAsk(nid, target);
     maybeInspectServerBuffer(nid, target, events, payload);
@@ -1009,6 +1149,14 @@ function handleMessage(raw: string): void {
       buffers.applyAroundSlice(nid, target, payload);
     } else if (payload.mode === 'latest') {
       buffers.applyLatestReplace(nid, target, payload);
+      if (Array.isArray(payload.inputHistory)) {
+        const replies = Array.isArray(payload.inputHistoryReplies)
+          ? payload.inputHistoryReplies.map((r: any) => pendingReplyFrom(r))
+          : undefined;
+        useInputHistoryStore
+          .getState()
+          .seedBuffer(nid, target, payload.inputHistory, replies, payload.bufferId);
+      }
       maybeClearStaleNamesAsk(nid, target);
     } else if (payload.direction === 'newer' || payload.mode === 'after') {
       buffers.appendHistory(nid, target, events, !!payload.hasMoreNewer);
@@ -1065,6 +1213,11 @@ function handleMessage(raw: string): void {
     return;
   }
 
+  if (payload.kind === 'buffer-numbers-changed') {
+    useBufferNumbersStore.getState().apply(payload.numbers);
+    return;
+  }
+
   if (payload.kind === 'network-collapsed-changed') {
     useNetworksStore.getState().applyCollapsed(Number(payload.networkId), !!payload.collapsed);
     return;
@@ -1106,12 +1259,18 @@ function handleMessage(raw: string): void {
   }
 
   if (payload.kind === 'buffer-closed') {
-    bufferClosed(payload.networkId ?? null, payload.target);
+    bufferClosed(payload.networkId ?? null, payload.target, payload.bufferId);
     return;
   }
 
   if (payload.kind === 'input-history-added') {
-    useInputHistoryStore.getState().add(payload.networkId, payload.target, payload.entry);
+    const entry = payload.entry ?? {
+      text: String(payload.text ?? ''),
+      reply: pendingReplyFrom(payload.reply),
+    };
+    useInputHistoryStore
+      .getState()
+      .add(payload.networkId ?? null, payload.target ?? '', entry, payload.bufferId);
     return;
   }
 
@@ -1141,7 +1300,7 @@ function handleMessage(raw: string): void {
   }
 
   if (payload.kind === 'pins-changed') {
-    usePinsStore.getState().setNetwork(payload.networkId, payload.pinned || []);
+    usePinsStore.getState().setNetwork(payload.networkId, payload.pinnedIds ?? payload.pinned ?? []);
     return;
   }
 
@@ -1156,10 +1315,13 @@ function handleMessage(raw: string): void {
   }
 
   if (payload.kind === 'nicklist-collapsed-changed') {
-    if (typeof payload.collapsed === 'boolean' && payload.target) {
-      useNicklistCollapseStore
-        .getState()
-        .applyChange(payload.networkId, payload.target, payload.collapsed);
+    if (typeof payload.collapsed === 'boolean' && (payload.target || payload.bufferId != null)) {
+      useNicklistCollapseStore.getState().applyChange({
+        bufferId: payload.bufferId,
+        networkId: payload.networkId,
+        target: payload.target,
+        collapsed: payload.collapsed,
+      });
     } else if (Array.isArray(payload.collapsed)) {
       useNicklistCollapseStore.getState().setNetwork(payload.networkId, payload.collapsed);
     }
@@ -1167,10 +1329,13 @@ function handleMessage(raw: string): void {
   }
 
   if (payload.kind === 'channel-notify-changed') {
-    if (payload.target && typeof payload.notifyAlways === 'boolean') {
-      useChannelNotifyStore
-        .getState()
-        .applyChange(payload.networkId, payload.target, payload.notifyAlways);
+    if ((payload.target || payload.bufferId != null) && typeof payload.notifyAlways === 'boolean') {
+      useChannelNotifyStore.getState().applyChange({
+        bufferId: payload.bufferId,
+        networkId: payload.networkId,
+        target: payload.target,
+        notifyAlways: payload.notifyAlways,
+      });
     } else if (payload.levels && typeof payload.levels === 'object') {
       useChannelNotifyStore.getState().setNetwork(payload.networkId, payload.levels);
     }
@@ -1491,6 +1656,7 @@ export function connectSocket(): void {
       clearConnectTimer();
       socketOpenedVisible = !pageHidden();
       socketReturnedAt = null;
+      flushMarkRead();
       for (const h of openHandlers) {
         try {
           h();
@@ -1567,6 +1733,7 @@ export function resetSocket(): void {
   socketOpenedVisible = false;
   socketReturnedAt = null;
   lastLossInBackground = false;
+  resetMarkRead();
   failAllPendingAcks('socket reset');
 }
 

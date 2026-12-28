@@ -38,6 +38,8 @@ import { usePinsStore } from '../stores/pins';
 import { useCategoriesStore, type Category } from '../stores/categories';
 import { useDraftStore } from '../stores/drafts';
 import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
+import { useBufferNumbersStore } from '../stores/bufferNumbers';
 import { useHighlightsStore } from '../stores/highlights';
 import { useDccStore } from '../stores/dcc';
 import { useConfigStore } from '../stores/config';
@@ -106,6 +108,10 @@ export const BufferList: React.FC<BufferListProps> = ({
   const sectionCollapsed = useCategoriesStore((s) => s.sectionCollapsed);
   const fishByNet = useFishTargetsStore((s) => s.byNetwork);
   void fishByNet;
+  const localFishEntries = useLocalFishKeysStore((s) => s.entries);
+  void localFishEntries;
+  const bufferNumberEntries = useBufferNumbersStore((s) => s.entries);
+  void bufferNumberEntries;
   const drafts = useDraftStore((s) => s.drafts);
   const replies = useDraftStore((s) => s.replies);
   const highlightUnread = useHighlightsStore((s) => s.unread);
@@ -366,6 +372,10 @@ export const BufferList: React.FC<BufferListProps> = ({
               onClick: () => usePinsStore.getState().pin(nid, buf.target),
             },
       );
+      items.push({
+        label: 'Blowfish Encryption…',
+        onClick: () => useDesktopUiStore.getState().openFishModal(nid, buf.target),
+      });
 
       const inCategory = useCategoriesStore.getState().categoryOf(nid, buf.target);
       const categoryChildren: ContextMenuItem[] = categories.map((cat) => {
@@ -490,8 +500,13 @@ export const BufferList: React.FC<BufferListProps> = ({
     const isPinned =
       buf.networkId != null &&
       (pinsByNet[buf.networkId] || []).some((p) => sameName(buf.networkId, p, buf.target));
-    const hasFish =
+    const hasServerFish =
       buf.networkId != null && useFishTargetsStore.getState().hasKey(buf.networkId, buf.target);
+    const localFish =
+      buf.networkId != null ? useLocalFishKeysStore.getState().getKey(buf.networkId, buf.target) : null;
+    const hasFish = hasServerFish || !!localFish;
+    const bufNumber =
+      buf.id != null ? useBufferNumbersStore.getState().numberOf(buf.id) : null;
     const muted = isRowMuted(buf);
     const netOffline =
       buf.networkId != null &&
@@ -582,9 +597,29 @@ export const BufferList: React.FC<BufferListProps> = ({
             </span>
           )}
         </span>
+        {bufNumber != null && (
+          <span
+            title={`Buffer #${bufNumber} (/go ${bufNumber})`}
+            style={{
+              fontSize: '10px',
+              opacity: 0.65,
+              fontFamily: 'var(--font-mono, monospace)',
+              flexShrink: 0,
+            }}
+          >
+            {bufNumber}
+          </span>
+        )}
         {isPinned && <Pin size={11} style={{ color: 'var(--fg-muted)', flexShrink: 0 }} />}
         {hasFish && (
-          <span title="Encrypted with a FiSH key" style={{ display: 'flex', flexShrink: 0 }}>
+          <span
+            title={
+              hasServerFish
+                ? 'Encrypted with Server FiSH key'
+                : `Encrypted with Local Blowfish (${localFish?.mode.toUpperCase()})`
+            }
+            style={{ display: 'flex', flexShrink: 0 }}
+          >
             <Lock size={11} style={{ color: 'var(--good)' }} aria-label="Encrypted with FiSH" />
           </span>
         )}

@@ -182,6 +182,7 @@ describe('Message sending & wsHub wire protocol', () => {
       type: 'draft-set',
       networkId: 1,
       target: '#lobby',
+      bufferId: 10,
       body: 'saved text',
       reply: null,
       age: expect.any(Number),
@@ -190,6 +191,7 @@ describe('Message sending & wsHub wire protocol', () => {
       type: 'draft-clear',
       networkId: 1,
       target: '#lobby',
+      bufferId: 10,
       age: expect.any(Number),
     });
     expect(sent).toContainEqual({

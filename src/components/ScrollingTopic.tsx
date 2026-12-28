@@ -2,19 +2,26 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
 import { stripIrcFormatting } from '../utils/mircFormat';
 import { LinkedText } from './LinkedText';
 
 interface ScrollingTopicProps {
   topic: string;
   networkId?: number | null;
+  target?: string;
 }
 
 /**
  * Single-line channel topic that truncates cleanly when idle and smoothly scrolls
  * horizontally on mouse hover (or wheel scrub) when its text overflows.
  */
-export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId }) => {
+export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId, target }) => {
+  const displayTopic = useLocalFishKeysStore((s) =>
+    topic && networkId != null && target
+      ? s.decryptText(networkId, target, topic)?.text ?? topic
+      : topic,
+  );
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const trackRef = useRef<HTMLSpanElement | null>(null);
   const [hovered, setHovered] = useState(false);
@@ -39,7 +46,7 @@ export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId
     if (viewportRef.current) viewportRef.current.scrollLeft = 0;
     const frame = requestAnimationFrame(() => measureOverflow());
     return () => cancelAnimationFrame(frame);
-  }, [topic, measureOverflow]);
+  }, [displayTopic, measureOverflow]);
 
   useEffect(() => {
     const viewport = viewportRef.current;
@@ -95,7 +102,7 @@ export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId
       } as React.CSSProperties)
     : undefined;
 
-  const plainTopic = useMemo(() => stripIrcFormatting(topic), [topic]);
+  const plainTopic = useMemo(() => stripIrcFormatting(displayTopic), [displayTopic]);
 
   return (
     <div
@@ -107,7 +114,7 @@ export const ScrollingTopic: React.FC<ScrollingTopicProps> = ({ topic, networkId
       className="hidden md:block flex-1 min-w-0 border-l border-[var(--border)] pl-2 py-0.5 topic-scroll-viewport text-xs text-[var(--header-fg)]"
     >
       <span ref={trackRef} className={trackClass} style={trackStyle}>
-        <LinkedText text={topic} networkId={networkId} />
+        <LinkedText text={displayTopic} networkId={networkId} />
       </span>
     </div>
   );

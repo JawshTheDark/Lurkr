@@ -5,10 +5,12 @@ import { registerSessionReset } from './sessionReset';
 import { clearPreviewCache } from '../hooks/useLinkPreview';
 import { resetPendingJump } from '../lib/jumpToMessage';
 import { cancelPendingNotificationJump } from '../lib/notificationRoute';
+import { resetMarkRead } from '../lib/markReadQueue';
 import { useAdminStore } from './admin';
 import { useAuthStore } from './auth';
 import { useAvatarSetsStore } from './avatarSets';
 import { useBookmarksStore } from './bookmarks';
+import { useBufferNumbersStore } from './bufferNumbers';
 import { useBuffersStore } from './buffers';
 import { useCategoriesStore } from './categories';
 import { useChanlistStore } from './chanlist';
@@ -55,6 +57,7 @@ export function registerAllSessionResets(): void {
     useAuthStore.getState().reset();
     useAvatarSetsStore.getState().reset();
     useBookmarksStore.getState().reset();
+    useBufferNumbersStore.getState().reset();
     useBuffersStore.getState().reset();
     useCategoriesStore.getState().reset();
     useChanlistStore.getState().reset();
@@ -94,5 +97,6 @@ export function registerAllSessionResets(): void {
     clearPreviewCache();
     resetPendingJump();
     cancelPendingNotificationJump();
+    resetMarkRead();
   });
 }

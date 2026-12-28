@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Brad Root
 // SPDX-License-Identifier: MPL-2.0
 
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDown,
@@ -34,6 +34,8 @@ import { useRelayBotsStore } from '../stores/relayBots';
 import { useWhoisStore } from '../stores/whois';
 import { useDesktopUiStore } from '../stores/desktopUi';
 import { useScrollStateStore } from '../stores/scrollState';
+import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
 import { socketSend } from '../services/socketBus';
 import { formatTimestamp, formatDate } from '../utils/timestamp';
 import { userDate, userHour12 } from '../utils/userClock';
@@ -50,7 +52,9 @@ import { resolveThemedNickColor } from '../lib/nickTheme';
 import { theirTimeTitle } from '../utils/timeZone';
 import { buildIgnoreSubmenuItem } from '../lib/ignoreMenu';
 import { jumpToMessage } from '../lib/jumpToMessage';
+import { setReaderPlace } from '../lib/readerPlace';
 import { setUnreadDividerShown } from '../lib/unreadDivider';
+import { fishBody } from '../lib/fish/codec';
 import { replyExcerpt, stripReplyAddress } from '../utils/replyText';
 import { isChannelTarget } from '../shared/channels';
 import { currentLayoutValue } from '../shared/settingsRenames';
@@ -82,6 +86,17 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   const unreadSeenRef = useRef(false);
   const unreadDismissedRef = useRef(false);
   const unreadLoadUnsubRef = useRef<(() => void) | null>(null);
+  const anchorSnapRef = useRef<{
+    key: string;
+    firstId: number | null;
+    lastId: number | null;
+    len: number;
+    scrollHeight: number;
+    scrollTop: number;
+    wasAtBottom: boolean;
+    anchorId: number | null;
+    anchorTop: number;
+  } | null>(null);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
   const [dragOver, setDragOver] = useState(false);
   const [glowTarget, setGlowTarget] = useState<{ messageId: number; nonce: number } | null>(null);
@@ -101,6 +116,10 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   const nickMetaByKey = useNickMetadataStore((s) => s.byKey);
   const globalIgnores = useIgnoresStore((s) => s.global);
   const byNetworkIgnores = useIgnoresStore((s) => s.byNetwork);
+  const localFishEntries = useLocalFishKeysStore((s) => s.entries);
+  const fishTargetsByNet = useFishTargetsStore((s) => s.byNetwork);
+  void localFishEntries;
+  void fishTargetsByNet;
   const netState = useNetworksStore((s) =>
     buffer.networkId != null ? s.states[buffer.networkId] : null,
   );
@@ -164,6 +183,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
   };
 
   const settings = useSettingsStore.getState();
+  const settingsLoaded = useSettingsStore((s) => s.loaded);
   const rawLayout = String(settings.effective('look.message.layout') || 'compact');
   const isCompactLayout =
     (currentLayoutValue(rawLayout) ?? (rawLayout === 'standard' ? 'traditional' : 'modern')) ===
@@ -470,6 +490,134 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     useScrollStateStore.getState().setUnreadAnchor(null);
   }, [buffer.networkId, buffer.target, dividerAfterId]);
 
+  const captureScrollAnchor = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    let anchorId: number | null = null;
+    let anchorTop = 0;
+    const rows = el.querySelectorAll('[data-msg-id]');
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i] as HTMLElement;
+      if (row.offsetTop + row.offsetHeight > el.scrollTop) {
+        const id = Number(row.getAttribute('data-msg-id'));
+        if (Number.isFinite(id) && id > 0) {
+          anchorId = id;
+          anchorTop = row.offsetTop;
+          break;
+        }
+      }
+    }
+    const firstId = typeof visibleMessages[0]?.id === 'number' ? Number(visibleMessages[0].id) : null;
+    const lastId = typeof newestVisible?.id === 'number' ? Number(newestVisible.id) : null;
+    anchorSnapRef.current = {
+      key: bufKeyStr,
+      firstId,
+      lastId,
+      len: visibleMessages.length,
+      scrollHeight: el.scrollHeight,
+      scrollTop: el.scrollTop,
+      wasAtBottom: atBottomRef.current,
+      anchorId,
+      anchorTop,
+    };
+  };
+
+  useLayoutEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const prev = anchorSnapRef.current;
+    const firstId = typeof visibleMessages[0]?.id === 'number' ? Number(visibleMessages[0].id) : null;
+    const lastId = typeof newestVisible?.id === 'number' ? Number(newestVisible.id) : null;
+    if (
+      prev &&
+      prev.key === bufKeyStr &&
+      !atBottomRef.current &&
+      !prev.wasAtBottom &&
+      !hasPendingJumpForBuffer
+    ) {
+      if (prev.anchorId != null && prev.anchorTop > 0) {
+        const anchorRow = el.querySelector(
+          `[data-msg-id="${prev.anchorId}"]`,
+        ) as HTMLElement | null;
+        if (anchorRow && anchorRow.offsetTop > 0) {
+          const delta = anchorRow.offsetTop - prev.anchorTop;
+          if (delta !== 0) el.scrollTop += delta;
+        }
+      } else if (
+        prev.firstId != null &&
+        firstId !== prev.firstId &&
+        visibleMessages.length > prev.len &&
+        lastId === prev.lastId
+      ) {
+        const grown = el.scrollHeight - prev.scrollHeight;
+        if (grown > 0) el.scrollTop = prev.scrollTop + grown;
+      }
+    }
+    captureScrollAnchor();
+  }, [
+    bufKeyStr,
+    visibleMessages.length,
+    visibleMessages[0]?.id,
+    newestVisibleKey,
+    expandedRuns,
+    hasPendingJumpForBuffer,
+  ]);
+
+  useEffect(() => {
+    return setReaderPlace((key, _evicting) => {
+      const el = scrollRef.current;
+      if (!el || key.toLowerCase() !== bufKeyStr.toLowerCase() || !el.clientHeight) return 'fine';
+      if (atBottomRef.current && !buffer.detached) return 'fine';
+      const cutTop = el.scrollTop - el.clientHeight;
+      const rows = el.querySelectorAll('[data-msg-id]');
+      let keepId: number | null = null;
+      for (let i = 0; i < rows.length; i++) {
+        const row = rows[i] as HTMLElement;
+        if (row.offsetTop + row.offsetHeight >= cutTop) {
+          const id = Number(row.getAttribute('data-msg-id'));
+          if (Number.isFinite(id) && id > 0) {
+            keepId = id;
+            break;
+          }
+        }
+      }
+      const firstId = buffer.messages.find((m) => typeof m.id === 'number')?.id ?? 0;
+      if (keepId != null && keepId > firstId) return keepId;
+      const distFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+      return distFromBottom > el.clientHeight * 2 ? 'away' : 'hold';
+    });
+  }, [bufKeyStr, buffer.detached, buffer.messages]);
+
+  useEffect(() => {
+    if (buffer.openedAtUnread || !settingsLoaded || !buffer.messages.length) return;
+    const standIn =
+      dividerAfterId > 0 &&
+      buffer.oldestId != null &&
+      buffer.oldestId > dividerAfterId &&
+      buffer.hasMoreOlder;
+    if (standIn && buffer.loadingHistory) return;
+    useBuffersStore.getState().markOpenedAtUnread(buffer.networkId, buffer.target, true);
+    if (hasPendingJumpForBuffer || buffer.detached || unreadSeenRef.current) return;
+    if (useSettingsStore.getState().effective('chat.open_at_unread') !== true) return;
+    if (!hasUnreadDivider) return;
+    if (standIn && (buffer.clearedBeforeId || 0) >= dividerAfterId) return;
+    useScrollStateStore.getState().requestScrollToUnread();
+  }, [
+    buffer.networkId,
+    buffer.target,
+    buffer.openedAtUnread,
+    buffer.messages.length,
+    buffer.oldestId,
+    buffer.hasMoreOlder,
+    buffer.loadingHistory,
+    buffer.detached,
+    buffer.clearedBeforeId,
+    settingsLoaded,
+    hasUnreadDivider,
+    dividerAfterId,
+    hasPendingJumpForBuffer,
+  ]);
+
   useEffect(() => {
     return () => {
       unreadLoadUnsubRef.current?.();
@@ -563,7 +711,9 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
       unreadLoadUnsubRef.current?.();
       const targetNetId = buffer.networkId;
       const targetName = buffer.target;
-      const token = useBuffersStore.getState().loadAround(targetNetId, targetName, dividerAfterId);
+      const token = useBuffersStore
+        .getState()
+        .loadAround(targetNetId, targetName, dividerAfterId, { nearest: true });
       if (token == null) {
         scrollDividerIntoView();
         return;
@@ -607,6 +757,10 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
     atBottomRef.current = distFromBottom < 48;
     setShowJumpBottom(distFromBottom > 160 || buffer.detached);
     evaluateUnreadVisibility();
+    captureScrollAnchor();
+    if (atBottomRef.current && !buffer.detached) {
+      useBuffersStore.getState().pruneToLiveCap(buffer.networkId, buffer.target);
+    }
 
     if (el.scrollTop < 120 && buffer.hasMoreOlder && !buffer.loadingHistory && buffer.oldestId != null) {
       useBuffersStore.getState().setLoadingHistory(buffer.networkId, buffer.target, true);
@@ -1039,6 +1193,8 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
           void revealedByMsg;
           void relayBotsByKey;
           void nickMetaByKey;
+          void localFishEntries;
+          void fishTargetsByNet;
           void netState?.userMetadata;
           const reactionGroups = m.id != null ? useReactionsStore.getState().groupsFor(m.id) : [];
           void reactionsByMsg;
@@ -1104,6 +1260,37 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
               : undefined;
 
           let text = relayed ? relayed.text : renderMessageText(m);
+          let localFishDecrypted = false;
+          let localFishPlain = false;
+          if (
+            !redaction &&
+            !(m as any).fish &&
+            !(m as any).fishPlain &&
+            !(m as any).fishFailed &&
+            buffer.networkId != null
+          ) {
+            const rawMsgBody = relayed ? relayed.text : String((m as any).text ?? m.body ?? '');
+            const rawFish = rawMsgBody ? fishBody(rawMsgBody) : null;
+            if (rawFish) {
+              const localDec = useLocalFishKeysStore
+                .getState()
+                .decryptText(buffer.networkId, buffer.target, rawMsgBody);
+              if (localDec) {
+                localFishDecrypted = true;
+                text =
+                  m.type === 'topic'
+                    ? `${m.nick} changed the topic to: ${localDec.text}`
+                    : localDec.text;
+              }
+            } else if (
+              !isSystemEvent &&
+              (m.type === 'message' || m.type === 'action' || m.type === 'notice') &&
+              useLocalFishKeysStore.getState().hasKey(buffer.networkId, buffer.target) &&
+              !useFishTargetsStore.getState().hasKey(buffer.networkId, buffer.target)
+            ) {
+              localFishPlain = true;
+            }
+          }
           if (replyTo?.parent && effectiveType === 'message' && parentNick) {
             const stripped = stripReplyAddress(text, parentNick);
             text =
@@ -1321,9 +1508,13 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                         minWidth: 0,
                       }}
                     >
-                      {!redaction && (m as any).fish && (
+                      {!redaction && ((m as any).fish || localFishDecrypted) && (
                         <span
-                          title="Encrypted with FiSH"
+                          title={
+                            (m as any).fish
+                              ? 'Encrypted with FiSH'
+                              : 'Decrypted locally with Blowfish key'
+                          }
                           style={{ color: 'var(--ok)', marginRight: '5px' }}
                         >
                           <Lock
@@ -1332,7 +1523,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
                           />
                         </span>
                       )}
-                      {!redaction && (m as any).fishPlain && (
+                      {!redaction && ((m as any).fishPlain || localFishPlain) && (
                         <span
                           className="status-to"
                           title="This buffer has a FiSH key, and this line was not encrypted."
@@ -1943,6 +2134,7 @@ export const MessageList: React.FC<MessageListProps> = ({ buffer, onOpenReaction
               useBuffersStore.getState().reattachToLive(buffer.networkId, buffer.target);
             } else if (scrollRef.current) {
               scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+              useBuffersStore.getState().pruneToLiveCap(buffer.networkId, buffer.target);
             }
           }}
           style={{

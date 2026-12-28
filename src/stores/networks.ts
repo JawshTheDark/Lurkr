@@ -32,6 +32,7 @@ export interface NetworkProxySummary {
 
 export interface Network {
   id: number;
+  server_buffer_id?: number;
   name: string;
   host: string;
   port: number;

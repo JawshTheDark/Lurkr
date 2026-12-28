@@ -13,6 +13,8 @@ import {
   Upload,
   CornerUpLeft,
   Loader2,
+  Lock,
+  Unlock,
 } from 'lucide-react';
 import { useBuffersStore, bufferKey } from '../stores/buffers';
 import { useNetworksStore } from '../stores/networks';
@@ -29,8 +31,11 @@ import { useDesktopUiStore } from '../stores/desktopUi';
 import { useAliasesStore } from '../stores/aliases';
 import { useCategoriesStore } from '../stores/categories';
 import { useThemesStore } from '../stores/themes';
-import { socketSend, socketSendWithAck } from '../services/socketBus';
+import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
+import { socketSend } from '../services/socketBus';
 import { askedChatPayload, dispatchSlashCommand, pushLocalInfo, SLASH_COMMANDS } from '../lib/commands/dispatch';
+import { sendWithLocalFishFallback } from '../lib/fish/outgoing';
 import { withoutFishKey } from '../lib/commands/fish';
 import {
   autoMarkupLevel,
@@ -170,6 +175,9 @@ export const MessageInput: React.FC<MessageInputProps> = ({
   );
   const recentRank = useRecentBuffersStore((s) => s.rank);
   const aliases = useAliasesStore((s) => s.aliases);
+  const serverFish = useFishTargetsStore((s) => s.hasKey(networkId, target));
+  const localFishEntry = useLocalFishKeysStore((s) => s.getKey(networkId, target));
+  const isFishEncrypted = !isServerBuffer && (serverFish || !!localFishEntry);
   const enterSends = useSettingsStore((s: any) => s.values.enterSends !== false);
   const historyIdxRef = useRef<number>(-1);
 
@@ -471,7 +479,16 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         q.length >= 2
           ? availableSlashCommands.filter((c) => !c.name.startsWith(q) && c.name.includes(q))
           : [];
-      return [...prefixMatches, ...subMatches]
+      const descMatches =
+        q.length >= 2
+          ? availableSlashCommands.filter(
+              (c) =>
+                !c.name.startsWith(q) &&
+                !c.name.includes(q) &&
+                c.description.toLowerCase().includes(q),
+            )
+          : [];
+      return [...prefixMatches, ...subMatches, ...descMatches]
         .slice(0, 15)
         .map((c) => ({
           kind: 'command',
@@ -651,12 +668,13 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         useRepliesStore.getState().cancel(replyKey);
       }
 
-      const ack = await socketSendWithAck({
+      const ack = await sendWithLocalFishFallback({
         type: 'send',
         networkId,
         target,
-        ...askedChatPayload(networkId, target, body),
-        ...(numericReplyTo !== undefined ? { replyTo: numericReplyTo } : {}),
+        text: body,
+        buildPlainPayload: (lineText) => askedChatPayload(networkId, target, lineText),
+        replyTo: numericReplyTo,
       });
 
       if (!ack.ok) {
@@ -1729,6 +1747,46 @@ export const MessageInput: React.FC<MessageInputProps> = ({
         >
           <Palette className="w-4 h-4" />
         </button>
+
+        {isFishEncrypted && networkId != null && (
+          <button
+            type="button"
+            disabled={isPaused}
+            aria-pressed={text.startsWith('+p ')}
+            aria-label={
+              text.startsWith('+p ')
+                ? 'Sending plaintext (+p ); click to re-enable Blowfish encryption'
+                : 'Blowfish encryption active; click to send plaintext (+p ) or right-click to manage key'
+            }
+            title={
+              text.startsWith('+p ')
+                ? 'Plaintext bypass (+p ) active — click to remove +p , right-click for key settings'
+                : `${serverFish ? 'Server FiSH' : `Local Blowfish (${localFishEntry?.mode.toUpperCase()})`} active — click to send plaintext (+p ), right-click for key settings`
+            }
+            onClick={() => {
+              if (text.startsWith('+p ')) updateText(text.slice(3));
+              else updateText(`+p ${text}`);
+              textareaRef.current?.focus();
+            }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              useDesktopUiStore.getState().openFishModal(networkId, target);
+            }}
+            style={{ height: '36px' }}
+            className={`inline-flex h-9 shrink-0 items-center gap-1 rounded-lg border px-2 text-xs font-medium transition-colors disabled:opacity-40 disabled:cursor-not-allowed ${
+              text.startsWith('+p ')
+                ? 'border-amber-500/40 bg-amber-500/15 text-amber-300'
+                : 'border-emerald-500/35 bg-emerald-500/10 text-emerald-400 hover:bg-emerald-500/20'
+            }`}
+          >
+            {text.startsWith('+p ') ? (
+              <Unlock className="w-3.5 h-3.5" />
+            ) : (
+              <Lock className="w-3.5 h-3.5" />
+            )}
+            <span>+p</span>
+          </button>
+        )}
 
         <div className="relative flex-1 flex">
           <textarea

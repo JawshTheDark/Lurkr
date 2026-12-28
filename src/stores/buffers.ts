@@ -11,6 +11,8 @@ import { setUnreadDividerShown, unreadDividerShown } from '../lib/unreadDivider'
 import { historyCountBy } from '../lib/historyPaging';
 export { historyCountBy };
 import { isChannelTarget, isDccChatTarget } from '../shared/channels';
+import { flushMarkRead, markRead } from '../lib/markReadQueue';
+import { readerPlace } from '../lib/readerPlace';
 
 const MAX_PER_BUFFER = 500;
 const MAX_MERGE_ROWS = 250;
@@ -147,6 +149,7 @@ export interface Buffer {
   pendingHistoryToken: number | null;
   pendingRefetch: boolean;
   unseeded: boolean;
+  openedAtUnread?: boolean;
   liveTailId?: number | null;
   modes?: string;
   modeParams?: Record<string, string>;
@@ -305,6 +308,7 @@ function snapshotLiveTailId(buf: Buffer): number | null {
 interface BuffersStoreState {
   buffers: Record<string, Buffer>;
   byKey: (key: string) => Buffer | null;
+  byId: (bufferId: number | null | undefined) => Buffer | null;
   hasBuffer: (networkId: number | string | null, target: string) => boolean;
   findByTarget: (networkId: number | string | null, target: string) => Buffer | null;
   forNetwork: (networkId: number) => Buffer[];
@@ -339,14 +343,17 @@ interface BuffersStoreState {
     networkId: number | string | null,
     target: string,
     messageId: number,
-    limit?: number,
+    limitOrOpts?: number | { limit?: number; nearest?: boolean },
   ) => number | null;
   applyAroundSlice: (networkId: number | string | null, target: string, payload: any) => void;
   reattachToLive: (networkId: number | string | null, target: string, limit?: number) => boolean;
   ensureHydrated: (networkId: number | string | null, target: string) => void;
   failInFlightHistory: () => void;
   openBuffer: (networkId: number | string, target: string) => boolean;
+  activateWhenHere: (networkId: number | string, target: string) => void;
   openDm: (networkId: number | string, nick: string) => void;
+  markOpenedAtUnread: (networkId: number | string | null, target: string, val?: boolean) => void;
+  pruneToLiveCap: (networkId: number | string | null, target: string) => void;
   claimPendingOpen: (networkId: number | string, target: string) => boolean;
   applyLatestReplace: (networkId: number | string | null, target: string, payload: any) => void;
   clearDetached: () => void;
@@ -424,6 +431,19 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
 
   byKey: (key) => get().buffers[key] || null,
 
+  byId: (bufferId) => {
+    if (typeof bufferId !== 'number') return null;
+    const key = keyById.get(bufferId);
+    if (key && get().buffers[key]) return get().buffers[key];
+    for (const [k, b] of Object.entries(get().buffers)) {
+      if (b.id === bufferId) {
+        keyById.set(bufferId, k);
+        return b;
+      }
+    }
+    return null;
+  },
+
   hasBuffer: (networkId, target) =>
     resolveExistingKey(get().buffers, networkId, target) !== null,
 
@@ -490,9 +510,29 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
 
     const messages = [...buf.messages, event];
     if (messages.length > MAX_PER_BUFFER) {
-      messages.splice(0, messages.length - MAX_PER_BUFFER);
-      buf.oldestId = messages[0]?.id ?? buf.oldestId;
-      buf.hasMoreOlder = true;
+      const excess = messages.length - MAX_PER_BUFFER;
+      const place = readerPlace(key, excess);
+      if (place === 'fine') {
+        messages.splice(0, excess);
+        buf.oldestId = messages[0]?.id ?? buf.oldestId;
+        buf.hasMoreOlder = true;
+      } else if (typeof place === 'number') {
+        const keepIdx = messages.findIndex((m) => m.id != null && Number(m.id) >= place);
+        const dropCount = keepIdx > 0 ? Math.min(excess, keepIdx) : 0;
+        if (dropCount > 0) {
+          messages.splice(0, dropCount);
+          buf.oldestId = messages[0]?.id ?? buf.oldestId;
+          buf.hasMoreOlder = true;
+        }
+      } else {
+        // 'away' or 'hold': avoid moving rows out from above a scrolled-back reader
+        const maxHold = MAX_PER_BUFFER * 4;
+        if (messages.length > maxHold) {
+          messages.splice(0, messages.length - maxHold);
+          buf.oldestId = messages[0]?.id ?? buf.oldestId;
+          buf.hasMoreOlder = true;
+        }
+      }
     }
     buf.messages = messages;
     if (buf.oldestId == null && event.id != null) buf.oldestId = event.id;
@@ -511,8 +551,7 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
         }
         if (event.id > buf.lastReadId) {
           buf.lastReadId = event.id;
-          socketSend({
-            type: 'mark-read',
+          markRead(key, {
             bufferId: buf.id,
             networkId: buf.networkId,
             target: buf.target,
@@ -639,10 +678,13 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
     set((s) => ({ buffers: { ...s.buffers, [key]: buf } }));
   },
 
-  loadAround: (networkId, target, messageId, limit = 100) => {
+  loadAround: (networkId, target, messageId, limitOrOpts = 100) => {
     if (typeof target === 'string' && target.startsWith(':server:')) return null;
     const anchorId = Number(messageId);
     if (!Number.isInteger(anchorId) || anchorId <= 0) return null;
+    const opts = typeof limitOrOpts === 'number' ? { limit: limitOrOpts } : limitOrOpts || {};
+    const limit = opts.limit ?? 100;
+    const nearest = !!opts.nearest;
     const state = get();
     const { key, buf } = getOrCreateBuffer(state.buffers, networkId, target);
     const wasDetached = buf.detached;
@@ -665,6 +707,7 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
       target: buf.target,
       anchorId,
       limit,
+      ...(nearest ? { nearest: true } : {}),
       countBy: historyCountBy(),
       token,
     });
@@ -703,6 +746,10 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
     const filtered = ((payload.events || []) as BufferMessage[]).filter(
       (e) => e.type !== 'away' && e.type !== 'back',
     );
+    if (payload.anchorMissing && filtered.length === 0) {
+      set((s) => ({ buffers: { ...s.buffers, [key]: buf } }));
+      return;
+    }
     const win = windowAroundAnchor(filtered, payload.anchorId ?? null, MAX_PER_BUFFER);
     buf.messages = win.events;
     buf.oldestId = win.events[0]?.id ?? null;
@@ -778,10 +825,54 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
     return socketSend({ type: 'open-buffer', networkId: Number(networkId), target });
   },
 
+  activateWhenHere: (networkId, target) => {
+    const existing = resolveExistingKey(get().buffers, networkId, target);
+    if (existing) {
+      get().activate(networkId, get().buffers[existing].target);
+      return;
+    }
+    const pKey = bufferKey(networkId, target).toLowerCase();
+    const prev = pendingOpens.get(pKey);
+    if (prev) clearTimeout(prev);
+    pendingOpens.set(
+      pKey,
+      setTimeout(() => pendingOpens.delete(pKey), PENDING_OPEN_TIMEOUT),
+    );
+  },
+
   openDm: (networkId, nick) => {
     get().ensure(networkId, nick);
     get().activate(networkId, nick);
     get().openBuffer(networkId, nick);
+  },
+
+  markOpenedAtUnread: (networkId, target, val = true) => {
+    const key = resolveExistingKey(get().buffers, networkId, target);
+    if (!key) return;
+    set((s) => ({
+      buffers: { ...s.buffers, [key]: { ...s.buffers[key], openedAtUnread: val } },
+    }));
+  },
+
+  pruneToLiveCap: (networkId, target) => {
+    const key = resolveExistingKey(get().buffers, networkId, target);
+    if (!key) return;
+    set((s) => {
+      const cur = s.buffers[key];
+      if (!cur || cur.detached || cur.messages.length <= MAX_PER_BUFFER) return s;
+      const sliced = cur.messages.slice(-MAX_PER_BUFFER);
+      return {
+        buffers: {
+          ...s.buffers,
+          [key]: {
+            ...cur,
+            messages: sliced,
+            oldestId: sliced[0]?.id ?? cur.oldestId,
+            hasMoreOlder: true,
+          },
+        },
+      };
+    });
   },
 
   claimPendingOpen: (networkId, target) => {
@@ -833,8 +924,7 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
       updatedBuf.highlighted = 0;
       updatedBuf.highlightsCapped = false;
       set((s) => ({ buffers: { ...s.buffers, [key]: { ...updatedBuf } } }));
-      socketSend({
-        type: 'mark-read',
+      markRead(key, {
         bufferId: updatedBuf.id,
         networkId: updatedBuf.networkId,
         target: updatedBuf.target,
@@ -1198,11 +1288,20 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
   },
 
   activate: (networkId, target, opts) => {
+    const prevKey = useNetworksStore.getState().activeKey;
     const state = get();
     const existingKey =
       networkId == null ? SYSTEM_KEY : resolveExistingKey(state.buffers, networkId, target);
     const canonicalTarget = existingKey ? state.buffers[existingKey].target : target;
     const { key, buf } = getOrCreateBuffer(state.buffers, networkId, canonicalTarget);
+    if (prevKey && prevKey !== key) {
+      flushMarkRead();
+      const prevBuf = state.buffers[prevKey];
+      if (prevBuf && !prevBuf.detached && prevBuf.messages.length > MAX_PER_BUFFER) {
+        get().pruneToLiveCap(prevBuf.networkId, prevBuf.target);
+      }
+    }
+    buf.openedAtUnread = false;
 
     if (buf.unread > 0 || buf.highlighted > 0) {
       buf.dividerAfterId = buf.lastReadId > 0 ? buf.lastReadId : null;
@@ -1217,8 +1316,7 @@ export const useBuffersStore = create<BuffersStoreState>((set, get) => ({
     const maxId = newestHeldId(buf.messages);
     if (!buf.unseeded && maxId > buf.lastReadId) {
       buf.lastReadId = maxId;
-      socketSend({
-        type: 'mark-read',
+      markRead(key, {
         bufferId: buf.id,
         networkId: buf.networkId,
         target: buf.target,

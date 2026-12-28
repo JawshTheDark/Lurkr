@@ -1632,6 +1632,15 @@ export const REGISTRY: readonly SettingOption[] = Object.freeze([
 
   // ─── Inline media viewer ──────────────────────────────────────────────
   {
+    key: 'chat.open_at_unread',
+    label: 'Open at the unread marker',
+    category: 'chat',
+    group: 'viewing',
+    type: 'bool',
+    default: false,
+    description: 'Open a buffer at its first unread line instead of the newest.',
+  },
+  {
     // ⚠ The key still says `image_modal` even though the viewer now plays video and
     // audio and reads text (#563). Renaming it is a MIGRATION, not a rename: the stored
     // row lives under the old key, so a new key would orphan it — silently switching

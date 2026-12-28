@@ -6,6 +6,7 @@ import { socketSendWithAck } from '../services/socketBus';
 import type { PendingReply } from './replies';
 import type { DraftReply } from '../shared/replies';
 import { replyExcerpt } from '../utils/replyText';
+import { idFor, useBuffersStore } from './buffers';
 
 const FLUSH_DEBOUNCE_MS = 500;
 
@@ -75,8 +76,9 @@ interface DraftsState {
   replyForKey: (k: string | null | undefined) => PendingReply | null;
   seed: (list: any[]) => void;
   applyRemote: (payload: {
-    networkId: number | string;
-    target: string;
+    networkId?: number | string | null;
+    target?: string;
+    bufferId?: number | null;
     body?: string;
     reply?: DraftReply | null;
     rev?: number;
@@ -131,7 +133,12 @@ export const useDraftStore = create<DraftsState>((set, get) => ({
     if (Array.isArray(list)) {
       for (const d of list) {
         if (!d) continue;
-        const k = key(d.networkId, d.target);
+        const resolvedBuf =
+          typeof d.bufferId === 'number' ? useBuffersStore.getState().byId(d.bufferId) : null;
+        const nid = d.networkId ?? resolvedBuf?.networkId;
+        const tgt = resolvedBuf?.target ?? d.target;
+        if (nid == null || !tgt) continue;
+        const k = key(nid, tgt);
         if (held.has(k)) {
           keep(k);
           continue;
@@ -159,8 +166,13 @@ export const useDraftStore = create<DraftsState>((set, get) => ({
     }
   },
 
-  applyRemote: ({ networkId, target, body, reply, rev }) => {
-    const k = key(networkId, target);
+  applyRemote: ({ networkId, target, bufferId, body, reply, rev }) => {
+    const resolvedBuf =
+      typeof bufferId === 'number' ? useBuffersStore.getState().byId(bufferId) : null;
+    const nid = networkId ?? resolvedBuf?.networkId;
+    const tgt = resolvedBuf?.target ?? target;
+    if (nid == null || !tgt) return;
+    const k = key(nid, tgt);
     const r = revOf(rev);
     if (pending.has(k) || k === composingKey) {
       if (r !== undefined) baseRev.set(k, r);
@@ -237,10 +249,11 @@ export const useDraftStore = create<DraftsState>((set, get) => ({
     const body = get().drafts[k] || '';
     const reply = replyRef(get().replies[k]);
     const sent = version.get(k) ?? 0;
+    const bufferId = idFor(networkId, target);
     const payload =
       body.length > 0 || reply
-        ? { type: 'draft-set', networkId: Number(networkId), target, body, reply, ...guardFor(k) }
-        : { type: 'draft-clear', networkId: Number(networkId), target, ...guardFor(k) };
+        ? { type: 'draft-set', ...(bufferId != null ? { bufferId } : {}), networkId: Number(networkId), target, body, reply, ...guardFor(k) }
+        : { type: 'draft-clear', ...(bufferId != null ? { bufferId } : {}), networkId: Number(networkId), target, ...guardFor(k) };
 
     inFlight.set(k, sent);
     void socketSendWithAck(payload).then((result) => {

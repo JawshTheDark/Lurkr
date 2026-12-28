@@ -2,15 +2,17 @@
 // SPDX-License-Identifier: MPL-2.0
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Lock, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { AppModal } from './AppModal';
 import { ChannelModeRow } from './ChannelModeRow';
+import { FishEncryptionSection } from './FishKeyModal';
 import { LinkedText } from './LinkedText';
 import { useBuffersStore } from '../stores/buffers';
 import { useNetworksStore } from '../stores/networks';
 import { useChannelNotifyStore } from '../stores/channelNotify';
 import { useIgnoresStore } from '../stores/ignores';
-import { useFishTargetsStore } from '../stores/fishTargets';
+import { useLocalFishKeysStore } from '../stores/localFishKeys';
+import { prepareTopicForLocalFish } from '../lib/fish/outgoing';
 import { onIrcEvent, onSocketOpen } from '../services/socket';
 import { socketSend, socketSendWithAck } from '../services/socketBus';
 import { getChannelNotifyRung, setChannelNotifyRung, type ChannelNotifyRung } from '../lib/channelNotifyRung';
@@ -181,9 +183,6 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
   errorsLenRef.current = errorsSeen.length;
 
   const canonicalTarget = buffer?.target || target;
-  const fishKeyed = useFishTargetsStore((s) =>
-    networkId != null ? s.hasKey(networkId, canonicalTarget) : false,
-  );
   const netConnected = useNetworksStore((s) =>
     networkId != null ? s.states[networkId]?.state === 'connected' : false,
   );
@@ -335,8 +334,13 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
     }
   }, [tabs, activeTab]);
 
-  // Topic derived state
-  const topic = buffer?.topic ?? '';
+  // Topic derived state (decrypting locally if a client-side Blowfish key is set)
+  const rawTopic = buffer?.topic ?? '';
+  const topic = useLocalFishKeysStore((s) =>
+    rawTopic && networkId != null
+      ? s.decryptText(networkId, canonicalTarget, rawTopic)?.text ?? rawTopic
+      : rawTopic,
+  );
   const topicShown = topicDraft ?? topic;
   const topicToSend = topicShown.replace(/[\r\n]+/g, ' ');
   const topicChanged = topicDraft !== null && topicToSend !== topic;
@@ -564,11 +568,12 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
     setSaving(true);
     try {
       if (topicToSave !== null) {
+        const wireTopic = prepareTopicForLocalFish(networkId, canonicalTarget, topicToSave).topic;
         const err = await sendAck({
           type: 'set-topic',
           networkId,
           channel: canonicalTarget,
-          topic: topicToSave,
+          topic: wireTopic,
         });
         if (err) {
           setSaveError(err);
@@ -960,24 +965,13 @@ export const ChannelModal: React.FC<ChannelModalProps> = ({
 
           <hr className="channel-divider" />
 
-          {/* FiSH Encryption status */}
+          {/* FiSH Blowfish Encryption */}
           <section className="channel-section">
-            <div className="channel-section-header">
-              <span className="channel-section-label flex items-center gap-1.5">
-                <Lock className="w-3.5 h-3.5" />
-                <span>FiSH Blowfish Encryption</span>
-              </span>
-              <span
-                className={`text-[11px] font-medium ${
-                  fishKeyed ? 'text-emerald-400' : 'text-[var(--fg-muted)]'
-                }`}
-              >
-                {fishKeyed ? 'Key set' : 'No key set'}
-              </span>
-            </div>
-            <p className="m-0 text-xs text-[var(--fg-muted)]">
-              Manage with <code>/setkey</code>, <code>/delkey</code>, and <code>/showkey</code>. Prefix a line with <code>+p </code> to send in plaintext.
-            </p>
+            <FishEncryptionSection
+              networkId={networkId}
+              target={canonicalTarget}
+              inline
+            />
           </section>
 
           {saveError && (

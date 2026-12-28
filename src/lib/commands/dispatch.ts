@@ -17,6 +17,9 @@ import { useDesktopUiStore } from '../../stores/desktopUi';
 import { useNickMetadataStore } from '../../stores/nickMetadata';
 import { useCategoriesStore, CATEGORY_NAME_MAX } from '../../stores/categories';
 import { useMergeBuffersStore } from '../../stores/mergeBuffers';
+import { useBufferNumbersStore, type BufferNumberAnswer } from '../../stores/bufferNumbers';
+import { useFishTargetsStore } from '../../stores/fishTargets';
+import { useLocalFishKeysStore } from '../../stores/localFishKeys';
 import { isChannelTarget } from '../../shared/channels';
 import { resolveAliases } from '../../shared/aliases';
 import {
@@ -26,6 +29,7 @@ import {
   type MarkupLevel,
 } from '../../shared/formatMarkup';
 import { jitsiRoomUrl } from '../../shared/jitsi';
+import { virtualConfig } from '../virtualBuffers';
 import { METADATA_COLOR_KEY, normalizeMetadataColor } from '../../shared/metadataKeys';
 import { parseIgnoreArgs } from '../../shared/parseIgnore';
 import { foldThemeName, THEME_NAME_MAX, themeNameError } from '../../shared/themePresets';
@@ -49,7 +53,13 @@ import {
 import { parseNickMetaCommand } from './nickMetadata';
 import { parseCategoryCommand, splitMoveArgs } from './category';
 import { parseExportScope, type ExportScope } from './export';
-import { parseFishCommand } from './fish';
+import { parseBlowfishCommand, parseFishCommand } from './fish';
+import { GO_USAGE, parseGoCommand, parseNumberCommand } from './number';
+import {
+  prepareTopicForLocalFish,
+  sendLocalDhKeyx,
+  sendWithLocalFishFallback,
+} from '../fish/outgoing';
 import { parseDccCommand } from './dcc';
 import { parseXdccCommand } from './xdcc';
 import { parseRelayCommand } from './relay';
@@ -122,10 +132,14 @@ const CORE_SLASH_COMMANDS: SlashCommandDef[] = [
   { name: 'color', args: '<#rrggbb|off>', description: 'Set or clear your IRCv3 nick color preference', category: 'general' },
   { name: 'tz', args: '<iana-zone|off>', description: 'Set or clear your IRCv3 time zone (e.g. Europe/Berlin)', category: 'general' },
   { name: 'nickmeta', args: '<nick> [name|avatar|color|tz|-field] [value]', description: 'Set or clear private local metadata overrides on a nick', category: 'general' },
-  { name: 'setkey', args: '[#chan|nick] <key>', description: 'Set a FiSH (Blowfish) encryption key for this channel or peer', category: 'general' },
-  { name: 'delkey', args: '[#chan|nick]', description: 'Remove a FiSH key', category: 'general' },
-  { name: 'showkey', args: '[#chan|nick]', description: 'Show a FiSH key locally', category: 'general' },
-  { name: 'keyx', args: '[nick]', description: 'Exchange a FiSH DH1080 key with a peer', category: 'general' },
+  { name: 'blowfish', args: '[ui|status|set <key>|local <key>|del|show|keyx [nick]]', description: 'Configure FiSH Blowfish encryption (UI, server key, local key, or DH1080)', category: 'general' },
+  { name: 'fish', args: '[ui|status|set <key>|local <key>|del|show|keyx [nick]]', description: 'Alias for /blowfish (FiSH Blowfish encryption)', category: 'general' },
+  { name: 'setkey', args: '[#chan|nick] <key>', description: 'Set a FiSH Blowfish encryption key for this channel or peer', category: 'general' },
+  { name: 'delkey', args: '[#chan|nick]', description: 'Remove a FiSH Blowfish key', category: 'general' },
+  { name: 'showkey', args: '[#chan|nick]', description: 'Show a FiSH Blowfish key locally', category: 'general' },
+  { name: 'keyx', args: '[nick]', description: 'Exchange a FiSH Blowfish DH1080 key with a peer', category: 'general' },
+  { name: 'number', args: '[n|list]', description: 'Assign or list permanent buffer numbers (#1734)', category: 'general' },
+  { name: 'go', args: '<n>', description: 'Jump to a numbered buffer', category: 'general' },
   { name: 'format', args: '<text>', description: 'Say your text with *markdown* and $b tokens formatted', category: 'general' },
   { name: 'f', args: '<text>', description: 'Alias for /format', category: 'general' },
   { name: 'plain', args: '<text>', description: 'Say your text as typed without auto-formatting', category: 'general' },
@@ -338,6 +352,218 @@ function runCategoryCommand(
   );
 }
 
+function switcherLabelForBuffer(buf: { networkId: number | null; target: string }): string {
+  const virtual = buf.networkId == null ? virtualConfig(buf.target) : null;
+  if (virtual) return virtual.label;
+  const net = useNetworksStore
+    .getState()
+    .networks.find((n) => n.id === buf.networkId);
+  const netLabel = net?.name || `net:${buf.networkId}`;
+  return `${netLabel}/${buf.target.startsWith(':server:') ? '[server]' : buf.target}`;
+}
+
+function runNumber(argLine: string, networkId: number | null, target: string): boolean {
+  const buffers = useBuffersStore.getState();
+  const bufferNumbers = useBufferNumbersStore.getState();
+  const cmd = parseNumberCommand(argLine);
+  const reply = (msg: string) => pushLocalInfo(networkId, target, msg);
+  if (cmd.kind === 'error') {
+    reply(cmd.message);
+    return true;
+  }
+  if (cmd.kind === 'list') {
+    const rows = bufferNumbers.entries.flatMap((e) => {
+      const buf = buffers.byId(e.bufferId);
+      return buf ? [`  ${e.number}  ${switcherLabelForBuffer(buf)}`] : [];
+    });
+    if (!rows.length) reply('no numbered buffers yet. /number <n> numbers this one.');
+    else for (const row of [`numbered buffers (${rows.length}):`, ...rows]) reply(row);
+    return true;
+  }
+  const here = buffers.findByTarget(networkId, target);
+  if (here?.id == null) {
+    reply('/number: this buffer cannot be numbered yet.');
+    return true;
+  }
+  const asked = bufferNumbers.set(here.id, cmd.kind === 'set' ? cmd.number : null);
+  if (!asked) {
+    reply('/number: not connected to the server, nothing changed.');
+    return false;
+  }
+  void asked.then((result) => {
+    if (!result.ok) {
+      reply(
+        result.error === 'buffer-closed'
+          ? '/number: this buffer is closed, so it takes no number.'
+          : result.error === 'timeout' || result.error === 'disconnected'
+            ? '/number: no answer from the server. /number list shows what it kept.'
+            : `/number: the server refused (${result.error ?? 'unknown'}).`,
+      );
+      return;
+    }
+    const { number, had, takenFrom } = result.data as BufferNumberAnswer;
+    if (number === null) {
+      reply(
+        had === null
+          ? 'this buffer has no number. /number <n> gives it one, /go <n> jumps to it.'
+          : `this buffer is no longer number ${had}.`,
+      );
+      return;
+    }
+    if (had === number) {
+      reply(`this buffer is already number ${number}.`);
+      return;
+    }
+    const holder = takenFrom == null ? null : buffers.byId(takenFrom);
+    reply(
+      `this buffer is now number ${number}` +
+        (holder ? `, taken from ${switcherLabelForBuffer(holder)}.` : '.'),
+    );
+  });
+  return true;
+}
+
+function runGo(argLine: string, networkId: number | null, target: string): boolean {
+  const buffers = useBuffersStore.getState();
+  const bufferNumbers = useBufferNumbersStore.getState();
+  const number = parseGoCommand(argLine);
+  if (number === null) {
+    pushLocalInfo(networkId, target, GO_USAGE);
+    return true;
+  }
+  const id = bufferNumbers.bufferIdFor(number);
+  const buf = id === null ? null : buffers.byId(id);
+  if (!buf) {
+    pushLocalInfo(networkId, target, `/go: no buffer is number ${number}. /number list`);
+    return true;
+  }
+  buffers.activate(buf.networkId, buf.target);
+  return true;
+}
+
+function runBlowfishCommand(
+  argLine: string,
+  nid: number,
+  issuingTarget: string,
+): boolean {
+  const buffers = useBuffersStore.getState();
+  const hereBuf = buffers.findByTarget(nid, issuingTarget);
+  const defaultTarget =
+    hereBuf && (hereBuf.kind === 'channel' || hereBuf.kind === 'dm') ? issuingTarget : null;
+  const parsed = parseBlowfishCommand(argLine, defaultTarget);
+  const reply = (msg: string) => pushLocalInfo(nid, issuingTarget, msg);
+
+  if (!parsed.ok) {
+    reply(parsed.usage);
+    return true;
+  }
+
+  const fishTargets = useFishTargetsStore.getState();
+  const localKeys = useLocalFishKeysStore.getState();
+
+  if (parsed.action === 'ui') {
+    if (!defaultTarget) {
+      reply('/blowfish: switch to a channel or DM, or run /blowfish status|set|local|del|show|keyx <target>.');
+      return true;
+    }
+    useDesktopUiStore.getState().openFishModal(nid, defaultTarget);
+    return true;
+  }
+
+  if (parsed.action === 'status') {
+    const hasServer = fishTargets.hasKey(nid, parsed.target);
+    const local = localKeys.getKey(nid, parsed.target);
+    const parts: string[] = [];
+    if (hasServer) parts.push('Server FiSH key active');
+    if (local) parts.push(`Local Blowfish (${local.mode.toUpperCase()}) key active`);
+    reply(
+      parts.length
+        ? `${parsed.target}: ${parts.join(' · ')}. Prefix a message with "+p " to send in plaintext.`
+        : `${parsed.target}: no Blowfish key set.`,
+    );
+    return true;
+  }
+
+  if (parsed.action === 'setkey') {
+    if (parsed.scope === 'local') {
+      const res = localKeys.setKey(nid, parsed.target, parsed.key);
+      if (!res.ok) {
+        reply(`/blowfish local: ${res.reason}.`);
+        return true;
+      }
+      reply(
+        `Set local Blowfish (${res.mode.toUpperCase()}) key for ${parsed.target}.` +
+          (fishTargets.hasKey(nid, parsed.target)
+            ? ' Note: a Server FiSH key also exists and handles outgoing encryption.'
+            : ''),
+      );
+      return true;
+    }
+    const sent = socketSend({
+      type: 'fish',
+      action: 'setkey',
+      networkId: nid,
+      target: parsed.target,
+      issuingTarget,
+      key: parsed.key,
+    });
+    if (!sent) reply('/blowfish: not connected to the Lurker server.');
+    return true;
+  }
+
+  if (parsed.action === 'delkey') {
+    const hasServer = fishTargets.hasKey(nid, parsed.target);
+    const removedLocal = localKeys.deleteKey(nid, parsed.target);
+    if (removedLocal) {
+      reply(`Removed local Blowfish key for ${parsed.target}.`);
+    }
+    if (hasServer || !removedLocal) {
+      const sent = socketSend({
+        type: 'fish',
+        action: 'delkey',
+        networkId: nid,
+        target: parsed.target,
+        issuingTarget,
+      });
+      if (!sent && !removedLocal) reply('/blowfish: not connected to the Lurker server.');
+    }
+    return true;
+  }
+
+  if (parsed.action === 'showkey') {
+    const hasServer = fishTargets.hasKey(nid, parsed.target);
+    const local = localKeys.getKey(nid, parsed.target);
+    if (local) {
+      reply(`Local Blowfish key for ${parsed.target}: ${local.mode}:${local.key}`);
+    }
+    if (hasServer || !local) {
+      const sent = socketSend({
+        type: 'fish',
+        action: 'showkey',
+        networkId: nid,
+        target: parsed.target,
+        issuingTarget,
+      });
+      if (!sent && !local) reply('/blowfish: not connected to the Lurker server.');
+    }
+    return true;
+  }
+
+  if (parsed.scope === 'local') {
+    sendLocalDhKeyx(nid, parsed.target, issuingTarget);
+    return true;
+  }
+  const sent = socketSend({
+    type: 'fish',
+    action: 'keyx',
+    networkId: nid,
+    target: parsed.target,
+    issuingTarget,
+  });
+  if (!sent) reply('/blowfish: not connected to the Lurker server.');
+  return true;
+}
+
 export async function dispatchSlashCommand(
   rawLine: string,
   networkId: number | null,
@@ -437,11 +663,12 @@ export async function dispatchSlashCommand(
       }
       buffers.openDm(nid, nick);
       if (msg) {
-        const ack = await socketSendWithAck({
+        const ack = await sendWithLocalFishFallback({
           type: 'send',
           networkId: nid,
           target: nick,
-          ...askedChatPayload(nid, target, msg),
+          text: msg,
+          buildPlainPayload: (lineText) => askedChatPayload(nid, target, lineText),
         });
         if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       }
@@ -452,12 +679,13 @@ export async function dispatchSlashCommand(
       const nid = requireNet();
       if (nid == null) return true;
       if (!rest) return true;
-      const ack = await socketSendWithAck({
+      const ack = await sendWithLocalFishFallback({
         type: 'action',
         networkId: nid,
         target,
-        ...askedChatPayload(nid, target, rest),
-        ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
+        text: rest,
+        buildPlainPayload: (lineText) => askedChatPayload(nid, target, lineText),
+        replyTo,
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
@@ -471,11 +699,12 @@ export async function dispatchSlashCommand(
         pushLocalInfo(nid, target, 'Usage: /notice <target> <message>');
         return true;
       }
-      const ack = await socketSendWithAck({
+      const ack = await sendWithLocalFishFallback({
         type: 'notice',
         networkId: nid,
         target: to,
-        ...askedChatPayload(nid, target, msg),
+        text: msg,
+        buildPlainPayload: (lineText) => askedChatPayload(nid, target, lineText),
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
@@ -499,9 +728,14 @@ export async function dispatchSlashCommand(
       }
       if (!rest) {
         const buf = buffers.byKey(`${nid}::${target}`);
-        pushLocalInfo(nid, target, buf?.topic ? `Topic: ${buf.topic}` : 'No topic set');
+        const rawTopic = buf?.topic || '';
+        const shownTopic = rawTopic
+          ? useLocalFishKeysStore.getState().decryptText(nid, target, rawTopic)?.text ?? rawTopic
+          : '';
+        pushLocalInfo(nid, target, shownTopic ? `Topic: ${shownTopic}` : 'No topic set');
       } else {
-        socketSend({ type: 'raw', networkId: nid, line: `TOPIC ${target} :${rest}` });
+        const topicPayload = prepareTopicForLocalFish(nid, target, rest).topic;
+        socketSend({ type: 'raw', networkId: nid, line: `TOPIC ${target} :${topicPayload}` });
       }
       return true;
     }
@@ -1016,12 +1250,13 @@ export async function dispatchSlashCommand(
       }
       const forcedLevel: MarkupLevel | undefined =
         cmd === 'plain' ? 'spoiler' : cmd === 'format' || cmd === 'f' ? 'all' : undefined;
-      const ack = await socketSendWithAck({
+      const ack = await sendWithLocalFishFallback({
         type: 'send',
         networkId: nid,
         target,
-        ...askedChatPayload(nid, target, body, forcedLevel),
-        ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
+        text: body,
+        buildPlainPayload: (lineText) => askedChatPayload(nid, target, lineText, forcedLevel),
+        replyTo,
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
@@ -1030,12 +1265,13 @@ export async function dispatchSlashCommand(
       const nid = requireNet();
       if (nid == null) return true;
       const shrugText = rest.trim() ? `${rest.trim()} ¯\\_(ツ)_/¯` : '¯\\_(ツ)_/¯';
-      const ack = await socketSendWithAck({
+      const ack = await sendWithLocalFishFallback({
         type: 'send',
         networkId: nid,
         target,
-        ...askedChatPayload(nid, target, shrugText),
-        ...(typeof replyTo === 'number' && Number.isInteger(replyTo) ? { replyTo } : {}),
+        text: shrugText,
+        buildPlainPayload: (lineText) => askedChatPayload(nid, target, lineText),
+        replyTo,
       });
       if (!ack.ok && ack.error) pushLocalInfo(nid, target, ack.error);
       return true;
@@ -1177,6 +1413,16 @@ export async function dispatchSlashCommand(
       });
       return true;
     }
+    case 'blowfish':
+    case 'fish': {
+      const nid = requireNet();
+      if (nid == null) return true;
+      return runBlowfishCommand(rest, nid, target);
+    }
+    case 'number':
+      return runNumber(rest, networkId, target);
+    case 'go':
+      return runGo(rest, networkId, target);
     case 'setkey':
     case 'delkey':
     case 'showkey':
@@ -1192,6 +1438,22 @@ export async function dispatchSlashCommand(
       if (!parsed.ok) {
         pushLocalInfo(nid, target, parsed.usage);
         return true;
+      }
+      if (parsed.action === 'delkey') {
+        const hasServer = useFishTargetsStore.getState().hasKey(nid, parsed.target);
+        const removedLocal = useLocalFishKeysStore.getState().deleteKey(nid, parsed.target);
+        if (removedLocal) {
+          pushLocalInfo(nid, target, `Removed local Blowfish key for ${parsed.target}.`);
+        }
+        if (!hasServer && removedLocal) return true;
+      }
+      if (parsed.action === 'showkey') {
+        const hasServer = useFishTargetsStore.getState().hasKey(nid, parsed.target);
+        const local = useLocalFishKeysStore.getState().getKey(nid, parsed.target);
+        if (local) {
+          pushLocalInfo(nid, target, `Local Blowfish key for ${parsed.target}: ${local.mode}:${local.key}`);
+        }
+        if (!hasServer && local) return true;
       }
       const sent = socketSend({
         type: 'fish',
